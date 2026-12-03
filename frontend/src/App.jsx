@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import AuthModal from "./components/AuthModal";
+import { supabase } from "./lib/supabase";
 
-const API_BASE = "http://127.0.0.1:5000/api";
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
 
 export default function App() {
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+
   const [level, setLevel] = useState("all");
   const [exercises, setExercises] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -10,12 +16,64 @@ export default function App() {
   const [segmented, setSegmented] = useState(null);
   const [fontSize, setFontSize] = useState(38);
   const [syllableGap, setSyllableGap] = useState(12);
+
   const [difficultUnits, setDifficultUnits] = useState([]);
   const [completedCount, setCompletedCount] = useState(0);
+  const [exerciseStartTime, setExerciseStartTime] = useState(Date.now());
   const [audioLoading, setAudioLoading] = useState(false);
   const [activeSyllable, setActiveSyllable] = useState("");
   const [error, setError] = useState("");
   const audioRef = useRef(null);
+
+  const loadUserData = async (userId) => {
+    if (!userId) return;
+    if (supabase) {
+      const { data: prof } = await supabase
+        .from("users")
+        .select("*")
+        .eq("user_id", userId)
+        .single();
+      if (prof) setProfile(prof);
+    }
+
+    try {
+      const [attRes, diffRes] = await Promise.all([
+        fetch(`${API_BASE}/attempts?user_id=${userId}`),
+        fetch(`${API_BASE}/difficult-units?user_id=${userId}`),
+      ]);
+      if (attRes.ok) {
+        const attData = await attRes.json();
+        setCompletedCount((attData.attempts || []).filter((a) => a.status === "completed").length);
+      }
+      if (diffRes.ok) {
+        const diffData = await diffRes.json();
+        setDifficultUnits(diffData.units || []);
+      }
+    } catch {
+      // Ignore if backend Supabase keys are not yet configured
+    }
+  };
+
+  useEffect(() => {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+      if (data.session?.user?.id) loadUserData(data.session.user.id);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      setSession(newSession);
+      if (newSession?.user?.id) {
+        loadUserData(newSession.user.id);
+      } else {
+        setProfile(null);
+        setCompletedCount(0);
+        setDifficultUnits([]);
+      }
+    });
+
+    return () => listener.subscription.unsubscribe();
+  }, []);
 
   const segmentText = async (textToSplit) => {
     if (!textToSplit?.trim()) return;
@@ -29,6 +87,7 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Segmentation failed");
       setSegmented(data);
+      setExerciseStartTime(Date.now());
     } catch (err) {
       setError(err.message);
     }
@@ -91,14 +150,64 @@ export default function App() {
     }
   };
 
-  const flagDifficult = (unit) => {
-    if (!difficultUnits.includes(unit)) {
-      setDifficultUnits([...difficultUnits, unit]);
+  const flagDifficult = async (grapheme) => {
+    if (session?.user?.id) {
+      const res = await fetch(`${API_BASE}/difficult-units`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: session.user.id, grapheme }),
+      });
+      if (res.ok) {
+        loadUserData(session.user.id);
+        return;
+      }
     }
+
+    setDifficultUnits((prev) => {
+      const existing = prev.find((u) => u.grapheme === grapheme);
+      if (existing) {
+        return prev.map((u) =>
+          u.grapheme === grapheme ? { ...u, error_count: u.error_count + 1 } : u
+        );
+      }
+      return [...prev, { grapheme, error_count: 1 }];
+    });
   };
 
-  const markFluentAndNext = () => {
-    setCompletedCount((c) => c + 1);
+  const clearDifficultUnit = async (grapheme) => {
+    if (session?.user?.id) {
+      await fetch(`${API_BASE}/difficult-units`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: session.user.id, grapheme }),
+      });
+      loadUserData(session.user.id);
+      return;
+    }
+    setDifficultUnits((prev) => prev.filter((u) => u.grapheme !== grapheme));
+  };
+
+  const markFluentAndNext = async () => {
+    const timeTakenSec = Math.max(1, Math.round((Date.now() - exerciseStartTime) / 1000));
+    const currentExercise = exercises[currentIndex];
+
+    if (session?.user?.id && currentExercise?.exercise_id) {
+      await fetch(`${API_BASE}/attempts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: session.user.id,
+          exercise_id: currentExercise.exercise_id,
+          accuracy_score: 100,
+          time_taken_sec: timeTakenSec,
+          status: "completed",
+        }),
+      });
+      loadUserData(session.user.id);
+    } else {
+      setCompletedCount((c) => c + 1);
+    }
+
     if (exercises.length > 0) {
       const nextIdx = (currentIndex + 1) % exercises.length;
       handleSelectExercise(nextIdx);
@@ -107,24 +216,52 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
+      {showAuthModal && (
+        <AuthModal
+          onClose={() => setShowAuthModal(false)}
+          onAuthSuccess={() => session?.user?.id && loadUserData(session.user.id)}
+        />
+      )}
+
       {/* Top Navigation Bar */}
       <nav className="bg-white border-b border-slate-200 px-6 py-4">
         <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-bold text-blue-950 tracking-tight">
-              VAYANAMITRA
-            </h1>
+            <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
             <p className="text-xs text-slate-500">
               Malayalam Reading Support System for Children with Dyslexia
             </p>
           </div>
-          <div className="flex items-center gap-4 text-xs font-semibold">
+
+          <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
             <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-3 py-1.5 rounded-full">
               Completed: {completedCount}
             </span>
             <span className="bg-rose-50 text-rose-800 border border-rose-200 px-3 py-1.5 rounded-full">
               Flagged Units: {difficultUnits.length}
             </span>
+
+            {session ? (
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+                <span className="text-slate-700">
+                  {profile?.full_name || session.user.email}
+                  {profile?.role ? ` (${profile.role})` : ""}
+                </span>
+                <button
+                  onClick={() => supabase?.auth.signOut()}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700"
+                >
+                  Sign Out
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => setShowAuthModal(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-blue-900 hover:bg-blue-950 text-white"
+              >
+                Sign In / Save Progress
+              </button>
+            )}
           </div>
         </div>
       </nav>
@@ -134,9 +271,7 @@ export default function App() {
         <section className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-bold uppercase text-slate-500">
-                Practice Level:
-              </span>
+              <span className="text-xs font-bold uppercase text-slate-500">Practice Level:</span>
               {["all", "letter", "word", "sentence"].map((lvl) => (
                 <button
                   key={lvl}
@@ -160,7 +295,6 @@ export default function App() {
             )}
           </div>
 
-          {/* Custom Word / Sentence Input */}
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
@@ -177,12 +311,9 @@ export default function App() {
             </button>
           </div>
 
-          {/* Dyslexia Visual Comfort Sliders */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
             <div>
-              <label className="text-xs font-semibold text-slate-600">
-                Font Size: {fontSize}px
-              </label>
+              <label className="text-xs font-semibold text-slate-600">Font Size: {fontSize}px</label>
               <input
                 type="range"
                 min="26"
@@ -276,7 +407,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Attempt Action Footer */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
               <button
                 onClick={() =>
@@ -301,27 +431,33 @@ export default function App() {
         {/* Flagged Difficult Letters / Conjuncts Panel */}
         {difficultUnits.length > 0 && (
           <section className="bg-rose-50/70 rounded-2xl border border-rose-200 p-5 space-y-2">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-rose-900">
-                Flagged Difficult Letters / Conjuncts (For Revision &amp; Report)
-              </h2>
-              <button
-                onClick={() => setDifficultUnits([])}
-                className="text-xs text-rose-700 underline"
-              >
-                Clear
-              </button>
-            </div>
-            <div className="flex flex-wrap gap-2 pt-1">
-              {difficultUnits.map((unit) => (
-                <button
-                  key={unit}
-                  onClick={() => playAudio(unit, true)}
-                  className="bg-white border border-rose-300 text-rose-950 px-3 py-1 rounded-lg text-lg font-bold hover:bg-rose-100"
-                  title="Click to practice pronunciation"
+            <h2 className="text-sm font-bold text-rose-900">
+              Flagged Difficult Letters / Conjuncts (Click to practice, × to mark mastered)
+            </h2>
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              {difficultUnits.map((item) => (
+                <div
+                  key={item.grapheme}
+                  className="flex items-center gap-1.5 bg-white border border-rose-300 text-rose-950 px-3 py-1 rounded-lg"
                 >
-                  {unit}
-                </button>
+                  <button
+                    onClick={() => playAudio(item.grapheme, true)}
+                    className="text-lg font-bold hover:text-blue-800"
+                    title="Click to hear pronunciation"
+                  >
+                    {item.grapheme}
+                  </button>
+                  <span className="text-xs bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded font-semibold">
+                    {item.error_count}×
+                  </span>
+                  <button
+                    onClick={() => clearDifficultUnit(item.grapheme)}
+                    className="text-xs text-slate-400 hover:text-emerald-700 pl-1 font-bold"
+                    title="Mark as mastered"
+                  >
+                    ✓
+                  </button>
+                </div>
               ))}
             </div>
           </section>
