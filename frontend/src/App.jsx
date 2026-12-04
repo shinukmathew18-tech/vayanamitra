@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import AuthModal from "./components/AuthModal";
+import ExerciseManager from "./components/ExerciseManager";
 import ProgressDashboard from "./components/ProgressDashboard";
 import { supabase } from "./lib/supabase";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
+
+const PAPER_THEMES = [
+  { id: "white", label: "Crisp White", bg: "#FFFFFF" },
+  { id: "cream", label: "Warm Cream", bg: "#FDF6E3" },
+  { id: "mint", label: "Soft Mint", bg: "#F0FDF4" },
+];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("reader");
@@ -16,8 +23,14 @@ export default function App() {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [customText, setCustomText] = useState("വിദ്യാലയം");
   const [segmented, setSegmented] = useState(null);
+
+  // Dyslexia visual comfort & guided decoding controls
   const [fontSize, setFontSize] = useState(38);
   const [syllableGap, setSyllableGap] = useState(12);
+  const [paperTheme, setPaperTheme] = useState(PAPER_THEMES[1]);
+  const [fontFamily, setFontFamily] = useState("Noto Sans Malayalam");
+  const [focusMode, setFocusMode] = useState(false);
+  const [revealedCount, setRevealedCount] = useState(1);
 
   const [difficultUnits, setDifficultUnits] = useState([]);
   const [completedCount, setCompletedCount] = useState(0);
@@ -89,13 +102,14 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Segmentation failed");
       setSegmented(data);
+      setRevealedCount(1);
       setExerciseStartTime(Date.now());
     } catch (err) {
       setError(err.message);
     }
   };
 
-  useEffect(() => {
+  const fetchExercises = () => {
     fetch(`${API_BASE}/exercises?level=${level}`)
       .then((res) => res.json())
       .then((data) => {
@@ -108,6 +122,10 @@ export default function App() {
         }
       })
       .catch(() => setError("Cannot connect to Flask server on port 5000."));
+  };
+
+  useEffect(() => {
+    fetchExercises();
   }, [level]);
 
   const playAudio = async (spokenText, slow = false) => {
@@ -216,6 +234,12 @@ export default function App() {
     }
   };
 
+  const totalSyllables = segmented
+    ? segmented.words.reduce((acc, w) => acc + w.syllables.length, 0)
+    : 0;
+
+  let runningSyllableCounter = 0;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       {showAuthModal && (
@@ -246,6 +270,16 @@ export default function App() {
                 }`}
               >
                 Reading Practice
+              </button>
+              <button
+                onClick={() => setActiveTab("exercises")}
+                className={`px-3 py-1.5 rounded-lg transition ${
+                  activeTab === "exercises"
+                    ? "bg-white text-blue-950 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Exercise Studio
               </button>
               <button
                 onClick={() => setActiveTab("dashboard")}
@@ -287,6 +321,8 @@ export default function App() {
       <main className="max-w-4xl mx-auto p-6 space-y-6">
         {activeTab === "dashboard" ? (
           <ProgressDashboard currentUserId={session?.user?.id} userRole={profile?.role} />
+        ) : activeTab === "exercises" ? (
+          <ExerciseManager exercises={exercises} onExercisesUpdated={fetchExercises} />
         ) : (
           <>
             {/* Level Filter & Exercise Selector */}
@@ -335,7 +371,8 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+              {/* Dyslexia Visual Comfort Controls */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-slate-100">
                 <div>
                   <label className="text-xs font-semibold text-slate-600">
                     Font Size: {fontSize}px
@@ -349,6 +386,7 @@ export default function App() {
                     className="w-full"
                   />
                 </div>
+
                 <div>
                   <label className="text-xs font-semibold text-slate-600">
                     Syllable Spacing: {syllableGap}px
@@ -362,6 +400,42 @@ export default function App() {
                     className="w-full"
                   />
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Typeface
+                  </label>
+                  <select
+                    value={fontFamily}
+                    onChange={(e) => setFontFamily(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700"
+                  >
+                    <option value="Noto Sans Malayalam">Noto Sans Malayalam</option>
+                    <option value="Manjari">Manjari (Rounded)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Paper Tint
+                  </label>
+                  <div className="flex gap-1.5">
+                    {PAPER_THEMES.map((theme) => (
+                      <button
+                        key={theme.id}
+                        type="button"
+                        onClick={() => setPaperTheme(theme)}
+                        style={{ backgroundColor: theme.bg }}
+                        title={theme.label}
+                        className={`w-7 h-7 rounded-lg border ${
+                          paperTheme.id === theme.id
+                            ? "ring-2 ring-blue-800 border-blue-800"
+                            : "border-slate-300"
+                        }`}
+                      />
+                    ))}
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -373,11 +447,31 @@ export default function App() {
 
             {/* Syllable-Segmented & Colour-Highlighted Reader Card */}
             {segmented && (
-              <section className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5">
+              <section
+                style={{ backgroundColor: paperTheme.bg, fontFamily }}
+                className="rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5 transition-colors"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                    Tap any coloured syllable to hear it or flag as difficult
-                  </span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                      Tap syllable to hear audio
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFocusMode(!focusMode);
+                        setRevealedCount(1);
+                      }}
+                      className={`text-xs font-semibold px-3 py-1 rounded-full border transition ${
+                        focusMode
+                          ? "bg-indigo-700 text-white border-indigo-700"
+                          : "bg-white/80 text-slate-700 border-slate-300 hover:bg-white"
+                      }`}
+                    >
+                      {focusMode ? "Step-by-Step: ON" : "Step-by-Step: OFF"}
+                    </button>
+                  </div>
+
                   <div className="flex gap-2">
                     <button
                       onClick={() => playAudio(customText, false)}
@@ -400,47 +494,72 @@ export default function App() {
                   {segmented.words.map((w, wIdx) => (
                     <div
                       key={wIdx}
-                      className="flex flex-wrap items-center p-4 rounded-2xl bg-slate-50 border border-slate-200"
+                      className="flex flex-wrap items-center p-4 rounded-2xl bg-white/80 border border-slate-200"
                       style={{ gap: `${syllableGap}px` }}
                     >
-                      {w.syllables.map((syl) => (
-                        <div key={syl.index} className="flex flex-col items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => playAudio(syl.text, false)}
-                            style={{
-                              backgroundColor: syl.bg,
-                              color: syl.textColor,
-                              borderColor: syl.border,
-                              fontSize: `${fontSize}px`,
-                            }}
-                            className={`px-3.5 py-1.5 rounded-xl border-2 font-bold leading-snug transition hover:scale-105 ${
-                              activeSyllable === syl.text ? "ring-4 ring-blue-300" : ""
-                            }`}
-                          >
-                            {syl.text}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => flagDifficult(syl.text)}
-                            className="text-[11px] text-slate-500 hover:text-rose-700 font-medium"
-                          >
-                            + Flag
-                          </button>
-                        </div>
-                      ))}
+                      {w.syllables.map((syl) => {
+                        runningSyllableCounter += 1;
+                        const isHidden = focusMode && runningSyllableCounter > revealedCount;
+                        return (
+                          <div key={syl.index} className="flex flex-col items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isHidden}
+                              onClick={() => playAudio(syl.text, false)}
+                              style={
+                                isHidden
+                                  ? { fontSize: `${fontSize}px` }
+                                  : {
+                                      backgroundColor: syl.bg,
+                                      color: syl.textColor,
+                                      borderColor: syl.border,
+                                      fontSize: `${fontSize}px`,
+                                    }
+                              }
+                              className={`px-3.5 py-1.5 rounded-xl border-2 font-bold leading-snug transition ${
+                                isHidden
+                                  ? "bg-slate-200/70 text-transparent border-dashed border-slate-300 select-none"
+                                  : "hover:scale-105 cursor-pointer"
+                              } ${activeSyllable === syl.text ? "ring-4 ring-blue-300" : ""}`}
+                            >
+                              {syl.text}
+                            </button>
+                            {!isHidden && (
+                              <button
+                                type="button"
+                                onClick={() => flagDifficult(syl.text)}
+                                className="text-[11px] text-slate-500 hover:text-rose-700 font-medium"
+                              >
+                                + Flag
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   ))}
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
+                {focusMode && revealedCount < totalSyllables && (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => setRevealedCount((c) => c + 1)}
+                      className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold"
+                    >
+                      Reveal Next Syllable ({revealedCount}/{totalSyllables}) &rarr;
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200/80">
                   <button
                     onClick={() =>
                       handleSelectExercise(
                         (currentIndex - 1 + exercises.length) % Math.max(exercises.length, 1)
                       )
                     }
-                    className="px-4 py-2 rounded-xl border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-100"
+                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-100"
                   >
                     &larr; Previous
                   </button>

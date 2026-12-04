@@ -122,25 +122,69 @@ def health():
     }), 200
 
 
-@app.route("/api/exercises", methods=["GET"])
-def get_exercises():
-    level = request.args.get("level")
+@app.route("/api/exercises", methods=["GET", "POST"])
+def handle_exercises():
     sb = get_supabase()
 
+    if request.method == "GET":
+        level = request.args.get("level")
+        if sb:
+            query = sb.table("reading_exercises").select("*").order("exercise_id")
+            if level and level != "all":
+                query = query.eq("level", level)
+            res = query.execute()
+            return jsonify({"exercises": res.data or []}), 200
+
+        items = (
+            [e for e in DEFAULT_EXERCISES if e["level"] == level]
+            if level and level != "all"
+            else DEFAULT_EXERCISES
+        )
+        return jsonify({"exercises": items}), 200
+
+    data = request.get_json(silent=True) or {}
+    level = data.get("level", "word").strip().lower()
+    malayalam_text = unicodedata.normalize("NFC", data.get("malayalam_text", "").strip())
+    difficulty_tag = data.get("difficulty_tag", "custom").strip() or "custom"
+
+    if level not in ("letter", "word", "sentence"):
+        return jsonify({"error": "Level must be letter, word, or sentence."}), 400
+    if not malayalam_text:
+        return jsonify({"error": "Malayalam text is required."}), 400
+
     if sb:
-        query = sb.table("reading_exercises").select("*").order("exercise_id")
-        if level and level != "all":
-            query = query.eq("level", level)
-        res = query.execute()
-        return jsonify({"exercises": res.data or []}), 200
+        res = (
+            sb.table("reading_exercises")
+            .insert({
+                "level": level,
+                "malayalam_text": malayalam_text,
+                "difficulty_tag": difficulty_tag,
+            })
+            .execute()
+        )
+        return jsonify({"exercise": res.data[0] if res.data else None}), 201
 
-    items = (
-        [e for e in DEFAULT_EXERCISES if e["level"] == level]
-        if level and level != "all"
-        else DEFAULT_EXERCISES
-    )
-    return jsonify({"exercises": items}), 200
+    new_id = max((e["exercise_id"] for e in DEFAULT_EXERCISES), default=0) + 1
+    new_item = {
+        "exercise_id": new_id,
+        "level": level,
+        "malayalam_text": malayalam_text,
+        "difficulty_tag": difficulty_tag,
+    }
+    DEFAULT_EXERCISES.append(new_item)
+    return jsonify({"exercise": new_item}), 201
 
+
+@app.route("/api/exercises/<int:exercise_id>", methods=["DELETE"])
+def delete_exercise(exercise_id: int):
+    sb = get_supabase()
+    if sb:
+        sb.table("reading_exercises").delete().eq("exercise_id", exercise_id).execute()
+        return jsonify({"deleted": exercise_id}), 200
+
+    global DEFAULT_EXERCISES
+    DEFAULT_EXERCISES = [e for e in DEFAULT_EXERCISES if e["exercise_id"] != exercise_id]
+    return jsonify({"deleted": exercise_id}), 200
 
 @app.route("/api/segment", methods=["POST"])
 def segment():
