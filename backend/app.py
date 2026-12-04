@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
+from services.pdf_report import build_progress_pdf
 from services.supabase_client import get_supabase
 from services.syllable_segmenter import segment_text
 from services.tts_service import synthesize_malayalam
@@ -24,6 +25,92 @@ DEFAULT_EXERCISES = [
     {"exercise_id": 8, "level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു.", "difficulty_tag": "sentence_basic"},
 ]
 
+DEMO_DASHBOARD = {
+    "student": {
+        "user_id": "demo-student",
+        "full_name": "Arjun Nair (Sample Student)",
+        "email": "arjun.student@vayanamitra.edu",
+        "grade_level": "Class 4",
+        "mode": "Demo Preview Data",
+    },
+    "summary": {
+        "completed_count": 7,
+        "avg_accuracy": 91.4,
+        "total_time_sec": 148,
+        "difficult_count": 4,
+    },
+    "level_breakdown": {"letter": 2, "word": 4, "sentence": 1},
+    "difficult_units": [
+        {"grapheme": "ദ്യാ", "error_count": 4},
+        {"grapheme": "സ്കാ", "error_count": 3},
+        {"grapheme": "ന്ദ്ര", "error_count": 2},
+        {"grapheme": "ല്ല്", "error_count": 1},
+    ],
+    "attempts": [
+        {"attempt_id": 101, "accuracy_score": 95, "time_taken_sec": 18, "status": "completed", "reading_exercises": {"level": "word", "malayalam_text": "വിദ്യാലയം"}},
+        {"attempt_id": 102, "accuracy_score": 88, "time_taken_sec": 24, "status": "completed", "reading_exercises": {"level": "word", "malayalam_text": "നമസ്കാരം"}},
+        {"attempt_id": 103, "accuracy_score": 92, "time_taken_sec": 31, "status": "completed", "reading_exercises": {"level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു."}},
+        {"attempt_id": 104, "accuracy_score": 100, "time_taken_sec": 14, "status": "completed", "reading_exercises": {"level": "letter", "malayalam_text": "അ ആ ഇ ഈ ഉ ഊ"}},
+    ],
+}
+
+
+def _collect_dashboard_data(user_id: str | None) -> dict:
+    sb = get_supabase()
+    if not sb or not user_id or user_id == "demo-student":
+        return DEMO_DASHBOARD
+
+    user_res = sb.table("users").select("*").eq("user_id", user_id).execute()
+    student = (
+        user_res.data[0]
+        if user_res.data
+        else {"user_id": user_id, "full_name": "Student", "email": "", "grade_level": "N/A"}
+    )
+    student["mode"] = "Live Supabase Data"
+
+    att_res = (
+        sb.table("reading_attempts")
+        .select("*, reading_exercises(level, malayalam_text, difficulty_tag)")
+        .eq("user_id", user_id)
+        .order("attempted_at", desc=True)
+        .execute()
+    )
+    attempts = att_res.data or []
+
+    diff_res = (
+        sb.table("difficult_units")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("error_count", desc=True)
+        .execute()
+    )
+    difficult_units = diff_res.data or []
+
+    completed = [a for a in attempts if a.get("status") == "completed"]
+    avg_acc = round(
+        sum(float(a.get("accuracy_score", 100)) for a in completed) / len(completed), 1
+    ) if completed else 0.0
+    total_time = sum(int(a.get("time_taken_sec", 0)) for a in attempts)
+
+    level_counts = {"letter": 0, "word": 0, "sentence": 0}
+    for a in completed:
+        lvl = (a.get("reading_exercises") or {}).get("level")
+        if lvl in level_counts:
+            level_counts[lvl] += 1
+
+    return {
+        "student": student,
+        "summary": {
+            "completed_count": len(completed),
+            "avg_accuracy": avg_acc,
+            "total_time_sec": total_time,
+            "difficult_count": len(difficult_units),
+        },
+        "level_breakdown": level_counts,
+        "difficult_units": difficult_units,
+        "attempts": attempts,
+    }
+
 
 @app.route("/api/health", methods=["GET"])
 def health():
@@ -31,7 +118,7 @@ def health():
     return jsonify({
         "status": "ok",
         "project": "VAYANAMITRA",
-        "database": "connected" if sb else "fallback_local"
+        "database": "connected" if sb else "fallback_local",
     }), 200
 
 
@@ -164,6 +251,46 @@ def handle_difficult_units():
             .execute()
         )
     return jsonify({"unit": res.data[0] if res.data else None}), 200
+
+
+@app.route("/api/students", methods=["GET"])
+def list_students():
+    sb = get_supabase()
+    students = []
+    if sb:
+        res = sb.table("users").select("user_id, full_name, email, grade_level").eq("role", "student").execute()
+        students = res.data or []
+    students.append({
+        "user_id": "demo-student",
+        "full_name": "Arjun Nair (Sample Student)",
+        "email": "arjun.student@vayanamitra.edu",
+        "grade_level": "Class 4",
+    })
+    return jsonify({"students": students}), 200
+
+
+@app.route("/api/dashboard", methods=["GET"])
+def get_dashboard():
+    user_id = request.args.get("user_id") or "demo-student"
+    return jsonify(_collect_dashboard_data(user_id)), 200
+
+
+@app.route("/api/report/pdf", methods=["GET"])
+def export_pdf_report():
+    user_id = request.args.get("user_id") or "demo-student"
+    dash = _collect_dashboard_data(user_id)
+    pdf_stream = build_progress_pdf(
+        student_info=dash["student"],
+        summary=dash["summary"],
+        difficult_units=dash["difficult_units"],
+        attempts=dash["attempts"],
+    )
+    return send_file(
+        pdf_stream,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name="VAYANAMITRA_Progress_Report.pdf",
+    )
 
 
 if __name__ == "__main__":
