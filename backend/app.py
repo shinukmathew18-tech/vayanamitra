@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 from services.pdf_report import build_progress_pdf
+from services.quiz_generator import build_syllable_puzzle
 from services.supabase_client import get_supabase
 from services.syllable_segmenter import segment_text
 from services.tts_service import synthesize_malayalam
@@ -47,10 +48,34 @@ DEMO_DASHBOARD = {
         {"grapheme": "ല്ല്", "error_count": 1},
     ],
     "attempts": [
-        {"attempt_id": 101, "accuracy_score": 95, "time_taken_sec": 18, "status": "completed", "reading_exercises": {"level": "word", "malayalam_text": "വിദ്യാലയം"}},
-        {"attempt_id": 102, "accuracy_score": 88, "time_taken_sec": 24, "status": "completed", "reading_exercises": {"level": "word", "malayalam_text": "നമസ്കാരം"}},
-        {"attempt_id": 103, "accuracy_score": 92, "time_taken_sec": 31, "status": "completed", "reading_exercises": {"level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു."}},
-        {"attempt_id": 104, "accuracy_score": 100, "time_taken_sec": 14, "status": "completed", "reading_exercises": {"level": "letter", "malayalam_text": "അ ആ ഇ ഈ ഉ ഊ"}},
+        {
+            "attempt_id": 101,
+            "accuracy_score": 95,
+            "time_taken_sec": 18,
+            "status": "completed",
+            "reading_exercises": {"level": "word", "malayalam_text": "വിദ്യാലയം"},
+        },
+        {
+            "attempt_id": 102,
+            "accuracy_score": 88,
+            "time_taken_sec": 24,
+            "status": "completed",
+            "reading_exercises": {"level": "word", "malayalam_text": "നമസ്കാരം"},
+        },
+        {
+            "attempt_id": 103,
+            "accuracy_score": 92,
+            "time_taken_sec": 31,
+            "status": "completed",
+            "reading_exercises": {"level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു."},
+        },
+        {
+            "attempt_id": 104,
+            "accuracy_score": 100,
+            "time_taken_sec": 14,
+            "status": "completed",
+            "reading_exercises": {"level": "letter", "malayalam_text": "അ ആ ഇ ഈ ഉ ഊ"},
+        },
     ],
 }
 
@@ -87,9 +112,11 @@ def _collect_dashboard_data(user_id: str | None) -> dict:
     difficult_units = diff_res.data or []
 
     completed = [a for a in attempts if a.get("status") == "completed"]
-    avg_acc = round(
-        sum(float(a.get("accuracy_score", 100)) for a in completed) / len(completed), 1
-    ) if completed else 0.0
+    avg_acc = (
+        round(sum(float(a.get("accuracy_score", 100)) for a in completed) / len(completed), 1)
+        if completed
+        else 0.0
+    )
     total_time = sum(int(a.get("time_taken_sec", 0)) for a in attempts)
 
     level_counts = {"letter": 0, "word": 0, "sentence": 0}
@@ -185,6 +212,7 @@ def delete_exercise(exercise_id: int):
     global DEFAULT_EXERCISES
     DEFAULT_EXERCISES = [e for e in DEFAULT_EXERCISES if e["exercise_id"] != exercise_id]
     return jsonify({"deleted": exercise_id}), 200
+
 
 @app.route("/api/segment", methods=["POST"])
 def segment():
@@ -302,7 +330,12 @@ def list_students():
     sb = get_supabase()
     students = []
     if sb:
-        res = sb.table("users").select("user_id, full_name, email, grade_level").eq("role", "student").execute()
+        res = (
+            sb.table("users")
+            .select("user_id, full_name, email, grade_level")
+            .eq("role", "student")
+            .execute()
+        )
         students = res.data or []
     students.append({
         "user_id": "demo-student",
@@ -335,6 +368,29 @@ def export_pdf_report():
         as_attachment=True,
         download_name="VAYANAMITRA_Progress_Report.pdf",
     )
+
+
+@app.route("/api/quiz/generate", methods=["GET"])
+def generate_quiz():
+    level = request.args.get("level", "word")
+    sb = get_supabase()
+
+    if sb:
+        query = sb.table("reading_exercises").select("*")
+        if level and level != "all":
+            query = query.eq("level", level)
+        res = query.execute()
+        pool = res.data or DEFAULT_EXERCISES
+    else:
+        pool = (
+            [e for e in DEFAULT_EXERCISES if e["level"] == level]
+            if level and level != "all"
+            else DEFAULT_EXERCISES
+        )
+
+    word_pool = [e for e in pool if len(e["malayalam_text"].split()) <= 3] or pool
+    puzzles = [build_syllable_puzzle(ex) for ex in word_pool]
+    return jsonify({"puzzles": puzzles}), 200
 
 
 if __name__ == "__main__":

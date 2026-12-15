@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import AuthModal from "./components/AuthModal";
 import ExerciseManager from "./components/ExerciseManager";
 import ProgressDashboard from "./components/ProgressDashboard";
+import RevisionTrainer from "./components/RevisionTrainer";
+import StoryReader from "./components/StoryReader";
+import SyllableQuiz from "./components/SyllableQuiz";
 import { supabase } from "./lib/supabase";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
@@ -11,6 +14,19 @@ const PAPER_THEMES = [
   { id: "cream", label: "Warm Cream", bg: "#FDF6E3" },
   { id: "mint", label: "Soft Mint", bg: "#F0FDF4" },
 ];
+
+function getStudentBadge(completedCount) {
+  if (completedCount >= 10) {
+    return { label: "Malayalam Reading Star", style: "bg-amber-100 text-amber-900 border-amber-300" };
+  }
+  if (completedCount >= 5) {
+    return { label: "Syllable Explorer", style: "bg-indigo-100 text-indigo-900 border-indigo-300" };
+  }
+  if (completedCount >= 1) {
+    return { label: "First Step Reader", style: "bg-emerald-100 text-emerald-900 border-emerald-300" };
+  }
+  return { label: "Ready to Read", style: "bg-slate-100 text-slate-700 border-slate-300" };
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState("reader");
@@ -39,6 +55,9 @@ export default function App() {
   const [activeSyllable, setActiveSyllable] = useState("");
   const [error, setError] = useState("");
   const audioRef = useRef(null);
+
+  const isStudentAccount = profile?.role === "student";
+  const badge = getStudentBadge(completedCount);
 
   const loadUserData = async (userId) => {
     if (!userId) return;
@@ -234,6 +253,12 @@ export default function App() {
     }
   };
 
+  const handleOpenWordInReader = (word) => {
+    setCustomText(word);
+    segmentText(word);
+    setActiveTab("reader");
+  };
+
   const totalSyllables = segmented
     ? segmented.words.reduce((acc, w) => acc + w.syllables.length, 0)
     : 0;
@@ -251,16 +276,21 @@ export default function App() {
 
       {/* Top Navigation Bar */}
       <nav className="bg-white border-b border-slate-200 px-6 py-4">
-        <div className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
+              <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
+                {badge.label}
+              </span>
+            </div>
             <p className="text-xs text-slate-500">
               Malayalam Reading Support System for Children with Dyslexia
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-            <div className="flex bg-slate-100 p-1 rounded-xl mr-1">
+            <div className="flex flex-wrap bg-slate-100 p-1 rounded-xl mr-1 gap-1">
               <button
                 onClick={() => setActiveTab("reader")}
                 className={`px-3 py-1.5 rounded-lg transition ${
@@ -269,18 +299,55 @@ export default function App() {
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                Reading Practice
+                Word Reader
               </button>
               <button
-                onClick={() => setActiveTab("exercises")}
+                onClick={() => setActiveTab("story")}
                 className={`px-3 py-1.5 rounded-lg transition ${
-                  activeTab === "exercises"
+                  activeTab === "story"
                     ? "bg-white text-blue-950 shadow-sm"
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                Exercise Studio
+                Story Mode
               </button>
+              <button
+                onClick={() => setActiveTab("quiz")}
+                className={`px-3 py-1.5 rounded-lg transition ${
+                  activeTab === "quiz"
+                    ? "bg-white text-blue-950 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Syllable Game
+              </button>
+              <button
+                onClick={() => setActiveTab("revision")}
+                className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
+                  activeTab === "revision"
+                    ? "bg-white text-blue-950 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <span>Revision Drill</span>
+                {difficultUnits.length > 0 && (
+                  <span className="bg-rose-600 text-white text-[10px] px-1.5 py-0.2 rounded-full">
+                    {difficultUnits.length}
+                  </span>
+                )}
+              </button>
+              {!isStudentAccount && (
+                <button
+                  onClick={() => setActiveTab("exercises")}
+                  className={`px-3 py-1.5 rounded-lg transition ${
+                    activeTab === "exercises"
+                      ? "bg-white text-blue-950 shadow-sm"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Exercise Studio
+                </button>
+              )}
               <button
                 onClick={() => setActiveTab("dashboard")}
                 className={`px-3 py-1.5 rounded-lg transition ${
@@ -300,7 +367,10 @@ export default function App() {
                   {profile?.role ? ` (${profile.role})` : ""}
                 </span>
                 <button
-                  onClick={() => supabase?.auth.signOut()}
+                  onClick={() => {
+                    supabase?.auth.signOut();
+                    setActiveTab("reader");
+                  }}
                   className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700"
                 >
                   Sign Out
@@ -318,11 +388,24 @@ export default function App() {
         </div>
       </nav>
 
-      <main className="max-w-4xl mx-auto p-6 space-y-6">
+      <main className="max-w-5xl mx-auto p-6 space-y-6">
         {activeTab === "dashboard" ? (
           <ProgressDashboard currentUserId={session?.user?.id} userRole={profile?.role} />
-        ) : activeTab === "exercises" ? (
+        ) : activeTab === "exercises" && !isStudentAccount ? (
           <ExerciseManager exercises={exercises} onExercisesUpdated={fetchExercises} />
+        ) : activeTab === "quiz" ? (
+          <SyllableQuiz
+            userId={session?.user?.id}
+            onProgressSaved={() => session?.user?.id && loadUserData(session.user.id)}
+          />
+        ) : activeTab === "revision" ? (
+          <RevisionTrainer
+            difficultUnits={difficultUnits}
+            onMarkMastered={clearDifficultUnit}
+            onPracticeInReader={handleOpenWordInReader}
+          />
+        ) : activeTab === "story" ? (
+          <StoryReader userId={session?.user?.id} onFlagDifficult={flagDifficult} />
         ) : (
           <>
             {/* Level Filter & Exercise Selector */}
@@ -576,9 +659,18 @@ export default function App() {
             {/* Flagged Difficult Letters / Conjuncts Panel */}
             {difficultUnits.length > 0 && (
               <section className="bg-rose-50/70 rounded-2xl border border-rose-200 p-5 space-y-2">
-                <h2 className="text-sm font-bold text-rose-900">
-                  Flagged Difficult Letters / Conjuncts (Click to practice, ✓ to mark mastered)
-                </h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-bold text-rose-900">
+                    Flagged Difficult Letters / Conjuncts (Click to practice, ✓ to mark mastered)
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("revision")}
+                    className="text-xs font-semibold text-blue-900 underline"
+                  >
+                    Open Revision Trainer &rarr;
+                  </button>
+                </div>
                 <div className="flex flex-wrap gap-2.5 pt-1">
                   {difficultUnits.map((item) => (
                     <div
