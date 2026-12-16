@@ -1,13 +1,23 @@
-import { useEffect, useRef, useState } from "react";
-import AuthModal from "./components/AuthModal";
+import { useEffect, useState } from "react";
+import AksharamalaChart from "./components/AksharamalaChart";
+import DailySession from "./components/DailySession";
+import DictationTrainer from "./components/DictationTrainer";
 import ExerciseManager from "./components/ExerciseManager";
+import LoginPage from "./components/LoginPage";
 import ProgressDashboard from "./components/ProgressDashboard";
 import RevisionTrainer from "./components/RevisionTrainer";
+import RhymeTrainer from "./components/RhymeTrainer";
+import SentenceBuilder from "./components/SentenceBuilder";
+import SentenceComprehension from "./components/SentenceComprehension";
+import SpeechPractice from "./components/SpeechPractice";
 import StoryReader from "./components/StoryReader";
 import SyllableQuiz from "./components/SyllableQuiz";
+import WordMatchGame from "./components/WordMatchGame";
+import { playMalayalamAudio, prefetchMalayalamAudio } from "./lib/audioPlayer";
 import { supabase } from "./lib/supabase";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
+const LOCAL_SESSION_KEY = "vayanamitra_active_user_v1";
 
 const PAPER_THEMES = [
   { id: "white", label: "Crisp White", bg: "#FFFFFF" },
@@ -29,18 +39,18 @@ function getStudentBadge(completedCount) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState("reader");
-  const [session, setSession] = useState(null);
+  const [activeUser, setActiveUser] = useState(null); // { id, email }
   const [profile, setProfile] = useState(null);
-  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authChecked, setAuthChecked] = useState(false);
 
+  const [activeTab, setActiveTab] = useState("reader");
   const [level, setLevel] = useState("all");
   const [exercises, setExercises] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [customText, setCustomText] = useState("വിദ്യാലയം");
   const [segmented, setSegmented] = useState(null);
 
-  // Dyslexia visual comfort & guided decoding controls
+  // Per-user saved dyslexia visual comfort settings
   const [fontSize, setFontSize] = useState(38);
   const [syllableGap, setSyllableGap] = useState(12);
   const [paperTheme, setPaperTheme] = useState(PAPER_THEMES[1]);
@@ -54,60 +64,129 @@ export default function App() {
   const [audioLoading, setAudioLoading] = useState(false);
   const [activeSyllable, setActiveSyllable] = useState("");
   const [error, setError] = useState("");
-  const audioRef = useRef(null);
 
   const isStudentAccount = profile?.role === "student";
   const badge = getStudentBadge(completedCount);
 
-  const loadUserData = async (userId) => {
+  const loadUserWorkspace = async (userId, fallbackProfile = null) => {
     if (!userId) return;
-    if (supabase) {
-      const { data: prof } = await supabase
-        .from("users")
-        .select("*")
-        .eq("user_id", userId)
-        .single();
-      if (prof) setProfile(prof);
-    }
 
     try {
-      const [attRes, diffRes] = await Promise.all([
-        fetch(`${API_BASE}/attempts?user_id=${userId}`),
-        fetch(`${API_BASE}/difficult-units?user_id=${userId}`),
+      const [profRes, attRes, diffRes] = await Promise.all([
+        fetch(`${API_BASE}/profile?user_id=${encodeURIComponent(userId)}`),
+        fetch(`${API_BASE}/attempts?user_id=${encodeURIComponent(userId)}`),
+        fetch(`${API_BASE}/difficult-units?user_id=${encodeURIComponent(userId)}`),
       ]);
+
+      if (profRes.ok) {
+        const profData = await profRes.json();
+        const resolvedProf = profData.profile || fallbackProfile;
+        if (resolvedProf) {
+          setProfile(resolvedProf);
+          if (resolvedProf.font_size) setFontSize(Number(resolvedProf.font_size));
+          if (resolvedProf.font_family) setFontFamily(resolvedProf.font_family);
+          if (resolvedProf.paper_theme) {
+            const matchedTheme = PAPER_THEMES.find((t) => t.id === resolvedProf.paper_theme);
+            if (matchedTheme) setPaperTheme(matchedTheme);
+          }
+        }
+      } else if (fallbackProfile) {
+        setProfile(fallbackProfile);
+      }
+
       if (attRes.ok) {
         const attData = await attRes.json();
         setCompletedCount((attData.attempts || []).filter((a) => a.status === "completed").length);
+      } else {
+        setCompletedCount(0);
       }
+
       if (diffRes.ok) {
         const diffData = await diffRes.json();
         setDifficultUnits(diffData.units || []);
+      } else {
+        setDifficultUnits([]);
       }
     } catch {
-      // Ignore if backend Supabase keys are not yet configured
+      if (fallbackProfile) setProfile(fallbackProfile);
     }
   };
 
+  // Restore active user session on reload
   useEffect(() => {
-    if (!supabase) return;
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      if (data.session?.user?.id) loadUserData(data.session.user.id);
-    });
+    const initSession = async () => {
+      if (supabase) {
+        const { data } = await supabase.auth.getSession();
+        if (data?.session?.user) {
+          const u = { id: data.session.user.id, email: data.session.user.email };
+          setActiveUser(u);
+          await loadUserWorkspace(u.id);
+          setAuthChecked(true);
+          return;
+        }
+      }
 
+      const savedLocal = localStorage.getItem(LOCAL_SESSION_KEY);
+      if (savedLocal) {
+        try {
+          const parsed = JSON.parse(savedLocal);
+          if (parsed?.user?.id) {
+            setActiveUser(parsed.user);
+            setProfile(parsed.profile);
+            await loadUserWorkspace(parsed.user.id, parsed.profile);
+          }
+        } catch {
+          localStorage.removeItem(LOCAL_SESSION_KEY);
+        }
+      }
+      setAuthChecked(true);
+    };
+
+    initSession();
+
+    if (!supabase) return;
     const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession);
-      if (newSession?.user?.id) {
-        loadUserData(newSession.user.id);
-      } else {
-        setProfile(null);
-        setCompletedCount(0);
-        setDifficultUnits([]);
+      if (newSession?.user) {
+        const u = { id: newSession.user.id, email: newSession.user.email };
+        setActiveUser(u);
+        loadUserWorkspace(u.id);
       }
     });
-
     return () => listener.subscription.unsubscribe();
   }, []);
+
+  const handleLoginSuccess = ({ user, profile: loggedProfile }) => {
+    setActiveUser(user);
+    setProfile(loggedProfile);
+    setActiveTab("reader");
+    localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify({ user, profile: loggedProfile }));
+    loadUserWorkspace(user.id, loggedProfile);
+  };
+
+  const handleSignOut = async () => {
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+    localStorage.removeItem(LOCAL_SESSION_KEY);
+    setActiveUser(null);
+    setProfile(null);
+    setCompletedCount(0);
+    setDifficultUnits([]);
+    setActiveTab("reader");
+  };
+
+  const saveVisualPreference = async (updates) => {
+    if (!activeUser?.id) return;
+    try {
+      await fetch(`${API_BASE}/profile`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: activeUser.id, ...updates }),
+      });
+    } catch {
+      // Ignore offline error
+    }
+  };
 
   const segmentText = async (textToSplit) => {
     if (!textToSplit?.trim()) return;
@@ -123,6 +202,9 @@ export default function App() {
       setSegmented(data);
       setRevealedCount(1);
       setExerciseStartTime(Date.now());
+
+      const syllableTexts = data.words.flatMap((w) => w.syllables.map((s) => s.text));
+      prefetchMalayalamAudio([textToSplit, ...syllableTexts]);
     } catch (err) {
       setError(err.message);
     }
@@ -144,34 +226,18 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchExercises();
-  }, [level]);
+    if (activeUser) {
+      fetchExercises();
+    }
+  }, [level, activeUser]);
 
   const playAudio = async (spokenText, slow = false) => {
     if (!spokenText?.trim()) return;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
     setAudioLoading(true);
     setActiveSyllable(spokenText);
     setError("");
     try {
-      const res = await fetch(`${API_BASE}/tts`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: spokenText, slow }),
-      });
-      if (!res.ok) throw new Error("Audio synthesis failed.");
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audioRef.current = audio;
-      audio.onended = () => {
-        URL.revokeObjectURL(url);
-        setActiveSyllable("");
-      };
-      await audio.play();
+      await playMalayalamAudio(spokenText, slow, () => setActiveSyllable(""));
     } catch (err) {
       setActiveSyllable("");
       setError(err.message);
@@ -190,61 +256,44 @@ export default function App() {
   };
 
   const flagDifficult = async (grapheme) => {
-    if (session?.user?.id) {
-      const res = await fetch(`${API_BASE}/difficult-units`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: session.user.id, grapheme }),
-      });
-      if (res.ok) {
-        loadUserData(session.user.id);
-        return;
-      }
-    }
-
-    setDifficultUnits((prev) => {
-      const existing = prev.find((u) => u.grapheme === grapheme);
-      if (existing) {
-        return prev.map((u) =>
-          u.grapheme === grapheme ? { ...u, error_count: u.error_count + 1 } : u
-        );
-      }
-      return [...prev, { grapheme, error_count: 1 }];
+    if (!activeUser?.id) return;
+    const res = await fetch(`${API_BASE}/difficult-units`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: activeUser.id, grapheme }),
     });
+    if (res.ok) {
+      loadUserWorkspace(activeUser.id);
+    }
   };
 
   const clearDifficultUnit = async (grapheme) => {
-    if (session?.user?.id) {
-      await fetch(`${API_BASE}/difficult-units`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: session.user.id, grapheme }),
-      });
-      loadUserData(session.user.id);
-      return;
-    }
-    setDifficultUnits((prev) => prev.filter((u) => u.grapheme !== grapheme));
+    if (!activeUser?.id) return;
+    await fetch(`${API_BASE}/difficult-units`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: activeUser.id, grapheme }),
+    });
+    loadUserWorkspace(activeUser.id);
   };
 
   const markFluentAndNext = async () => {
     const timeTakenSec = Math.max(1, Math.round((Date.now() - exerciseStartTime) / 1000));
     const currentExercise = exercises[currentIndex];
 
-    if (session?.user?.id && currentExercise?.exercise_id) {
+    if (activeUser?.id && currentExercise?.exercise_id) {
       await fetch(`${API_BASE}/attempts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          user_id: session.user.id,
+          user_id: activeUser.id,
           exercise_id: currentExercise.exercise_id,
           accuracy_score: 100,
           time_taken_sec: timeTakenSec,
           status: "completed",
         }),
       });
-      loadUserData(session.user.id);
-    } else {
-      setCompletedCount((c) => c + 1);
+      loadUserWorkspace(activeUser.id);
     }
 
     if (exercises.length > 0) {
@@ -259,75 +308,117 @@ export default function App() {
     setActiveTab("reader");
   };
 
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#FDF6E3] flex items-center justify-center text-sm font-semibold text-blue-950">
+        Loading VAYANAMITRA...
+      </div>
+    );
+  }
+
+  // Dedicated Login Page so every user enters their own isolated space
+  if (!activeUser) {
+    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+  }
+
   const totalSyllables = segmented
     ? segmented.words.reduce((acc, w) => acc + w.syllables.length, 0)
     : 0;
 
   let runningSyllableCounter = 0;
 
+  const navBtnClass = (tabId) =>
+    `px-3 py-1.5 rounded-lg transition ${
+      activeTab === tabId
+        ? "bg-blue-900 text-white shadow-sm"
+        : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+    }`;
+
+  const displayName = profile?.full_name || activeUser.email;
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {showAuthModal && (
-        <AuthModal
-          onClose={() => setShowAuthModal(false)}
-          onAuthSuccess={() => session?.user?.id && loadUserData(session.user.id)}
-        />
-      )}
-
       {/* Top Navigation Bar */}
       <nav className="bg-white border-b border-slate-200 px-6 py-4">
-        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
-              <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
-                {badge.label}
-              </span>
+        <div className="max-w-6xl mx-auto space-y-3">
+          {/* Brand & Personal Space Account Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-950 border border-blue-200">
+                  {displayName}&apos;s Space
+                </span>
+                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
+                  {badge.label}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                Personal Malayalam Reading Workspace • {profile?.role || "student"}
+                {profile?.grade_level && profile.grade_level !== "N/A"
+                  ? ` (${profile.grade_level})`
+                  : ""}
+              </p>
             </div>
-            <p className="text-xs text-slate-500">
-              Malayalam Reading Support System for Children with Dyslexia
-            </p>
+
+            <div className="flex items-center gap-2.5 text-xs font-semibold">
+              <span className="text-slate-600 hidden sm:inline">{activeUser.email}</span>
+              <button
+                onClick={handleSignOut}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 transition"
+              >
+                Switch User / Sign Out
+              </button>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-            <div className="flex flex-wrap bg-slate-100 p-1 rounded-xl mr-1 gap-1">
-              <button
-                onClick={() => setActiveTab("reader")}
-                className={`px-3 py-1.5 rounded-lg transition ${
-                  activeTab === "reader"
-                    ? "bg-white text-blue-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
+          {/* Categorized Module Navigation */}
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
+              <span className="px-2 text-[10px] font-bold uppercase text-slate-400">Read:</span>
+              <button onClick={() => setActiveTab("daily")} className={navBtnClass("daily")}>
+                Daily Plan
+              </button>
+              <button onClick={() => setActiveTab("reader")} className={navBtnClass("reader")}>
                 Word Reader
               </button>
-              <button
-                onClick={() => setActiveTab("story")}
-                className={`px-3 py-1.5 rounded-lg transition ${
-                  activeTab === "story"
-                    ? "bg-white text-blue-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
+              <button onClick={() => setActiveTab("aksharamala")} className={navBtnClass("aksharamala")}>
+                Aksharamala
+              </button>
+              <button onClick={() => setActiveTab("story")} className={navBtnClass("story")}>
                 Story Mode
               </button>
-              <button
-                onClick={() => setActiveTab("quiz")}
-                className={`px-3 py-1.5 rounded-lg transition ${
-                  activeTab === "quiz"
-                    ? "bg-white text-blue-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
+              <button onClick={() => setActiveTab("comprehension")} className={navBtnClass("comprehension")}>
+                Comprehension
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
+              <span className="px-2 text-[10px] font-bold uppercase text-slate-400">Practice:</span>
+              <button onClick={() => setActiveTab("quiz")} className={navBtnClass("quiz")}>
                 Syllable Game
               </button>
+              <button onClick={() => setActiveTab("match")} className={navBtnClass("match")}>
+                Word Match
+              </button>
+              <button onClick={() => setActiveTab("sentence_builder")} className={navBtnClass("sentence_builder")}>
+                Sentence Builder
+              </button>
+              <button onClick={() => setActiveTab("rhymes")} className={navBtnClass("rhymes")}>
+                Rhymes
+              </button>
+              <button onClick={() => setActiveTab("dictation")} className={navBtnClass("dictation")}>
+                Dictation
+              </button>
+              <button onClick={() => setActiveTab("speak")} className={navBtnClass("speak")}>
+                Speak Check
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
               <button
                 onClick={() => setActiveTab("revision")}
-                className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
-                  activeTab === "revision"
-                    ? "bg-white text-blue-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
+                className={`${navBtnClass("revision")} flex items-center gap-1.5`}
               >
                 <span>Revision Drill</span>
                 {difficultUnits.length > 0 && (
@@ -337,66 +428,49 @@ export default function App() {
                 )}
               </button>
               {!isStudentAccount && (
-                <button
-                  onClick={() => setActiveTab("exercises")}
-                  className={`px-3 py-1.5 rounded-lg transition ${
-                    activeTab === "exercises"
-                      ? "bg-white text-blue-950 shadow-sm"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
+                <button onClick={() => setActiveTab("exercises")} className={navBtnClass("exercises")}>
                   Exercise Studio
                 </button>
               )}
-              <button
-                onClick={() => setActiveTab("dashboard")}
-                className={`px-3 py-1.5 rounded-lg transition ${
-                  activeTab === "dashboard"
-                    ? "bg-white text-blue-950 shadow-sm"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                Progress &amp; Reports
+              <button onClick={() => setActiveTab("dashboard")} className={navBtnClass("dashboard")}>
+                My Progress &amp; Reports
               </button>
             </div>
-
-            {session ? (
-              <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
-                <span className="text-slate-700">
-                  {profile?.full_name || session.user.email}
-                  {profile?.role ? ` (${profile.role})` : ""}
-                </span>
-                <button
-                  onClick={() => {
-                    supabase?.auth.signOut();
-                    setActiveTab("reader");
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700"
-                >
-                  Sign Out
-                </button>
-              </div>
-            ) : (
-              <button
-                onClick={() => setShowAuthModal(true)}
-                className="px-3.5 py-1.5 rounded-lg bg-blue-900 hover:bg-blue-950 text-white"
-              >
-                Sign In / Save Progress
-              </button>
-            )}
           </div>
         </div>
       </nav>
 
       <main className="max-w-5xl mx-auto p-6 space-y-6">
-        {activeTab === "dashboard" ? (
-          <ProgressDashboard currentUserId={session?.user?.id} userRole={profile?.role} />
+        {activeTab === "daily" ? (
+          <DailySession
+            userId={activeUser.id}
+            difficultUnits={difficultUnits}
+            onFlagDifficult={flagDifficult}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "dashboard" ? (
+          <ProgressDashboard
+            currentUserId={activeUser.id}
+            userRole={profile?.role || "student"}
+            userFullName={displayName}
+          />
         ) : activeTab === "exercises" && !isStudentAccount ? (
           <ExerciseManager exercises={exercises} onExercisesUpdated={fetchExercises} />
         ) : activeTab === "quiz" ? (
           <SyllableQuiz
-            userId={session?.user?.id}
-            onProgressSaved={() => session?.user?.id && loadUserData(session.user.id)}
+            userId={activeUser.id}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "match" ? (
+          <WordMatchGame
+            userId={activeUser.id}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "sentence_builder" ? (
+          <SentenceBuilder
+            userId={activeUser.id}
+            onPracticeInReader={handleOpenWordInReader}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
           />
         ) : activeTab === "revision" ? (
           <RevisionTrainer
@@ -405,7 +479,33 @@ export default function App() {
             onPracticeInReader={handleOpenWordInReader}
           />
         ) : activeTab === "story" ? (
-          <StoryReader userId={session?.user?.id} onFlagDifficult={flagDifficult} />
+          <StoryReader userId={activeUser.id} onFlagDifficult={flagDifficult} />
+        ) : activeTab === "comprehension" ? (
+          <SentenceComprehension
+            userId={activeUser.id}
+            onPracticeInReader={handleOpenWordInReader}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "rhymes" ? (
+          <RhymeTrainer
+            userId={activeUser.id}
+            onPracticeInReader={handleOpenWordInReader}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "aksharamala" ? (
+          <AksharamalaChart onFlagDifficult={flagDifficult} />
+        ) : activeTab === "speak" ? (
+          <SpeechPractice
+            userId={activeUser.id}
+            onFlagDifficult={flagDifficult}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
+        ) : activeTab === "dictation" ? (
+          <DictationTrainer
+            userId={activeUser.id}
+            onFlagDifficult={flagDifficult}
+            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+          />
         ) : (
           <>
             {/* Level Filter & Exercise Selector */}
@@ -430,10 +530,10 @@ export default function App() {
 
                 <div className="flex items-center gap-2 text-xs font-semibold">
                   <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
-                    Completed: {completedCount}
+                    My Completed: {completedCount}
                   </span>
                   <span className="bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1 rounded-full">
-                    Flagged: {difficultUnits.length}
+                    My Flagged: {difficultUnits.length}
                   </span>
                 </div>
               </div>
@@ -454,7 +554,7 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Dyslexia Visual Comfort Controls */}
+              {/* Per-User Saved Dyslexia Visual Comfort Controls */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-slate-100">
                 <div>
                   <label className="text-xs font-semibold text-slate-600">
@@ -465,7 +565,11 @@ export default function App() {
                     min="26"
                     max="56"
                     value={fontSize}
-                    onChange={(e) => setFontSize(Number(e.target.value))}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setFontSize(val);
+                      saveVisualPreference({ font_size: val });
+                    }}
                     className="w-full"
                   />
                 </div>
@@ -490,7 +594,11 @@ export default function App() {
                   </label>
                   <select
                     value={fontFamily}
-                    onChange={(e) => setFontFamily(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFontFamily(val);
+                      saveVisualPreference({ font_family: val });
+                    }}
                     className="w-full rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700"
                   >
                     <option value="Noto Sans Malayalam">Noto Sans Malayalam</option>
@@ -507,7 +615,10 @@ export default function App() {
                       <button
                         key={theme.id}
                         type="button"
-                        onClick={() => setPaperTheme(theme)}
+                        onClick={() => {
+                          setPaperTheme(theme);
+                          saveVisualPreference({ paper_theme: theme.id });
+                        }}
                         style={{ backgroundColor: theme.bg }}
                         title={theme.label}
                         className={`w-7 h-7 rounded-lg border ${
@@ -661,7 +772,7 @@ export default function App() {
               <section className="bg-rose-50/70 rounded-2xl border border-rose-200 p-5 space-y-2">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-bold text-rose-900">
-                    Flagged Difficult Letters / Conjuncts (Click to practice, ✓ to mark mastered)
+                    {displayName}&apos;s Flagged Letters / Conjuncts (Click to practice, ✓ to mark mastered)
                   </h2>
                   <button
                     type="button"

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
+from services.orthography_generator import build_orthography_drill
 from services.pdf_report import build_progress_pdf
 from services.quiz_generator import build_syllable_puzzle
 from services.supabase_client import get_supabase
@@ -26,90 +27,63 @@ DEFAULT_EXERCISES = [
     {"exercise_id": 8, "level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു.", "difficulty_tag": "sentence_basic"},
 ]
 
-DEMO_DASHBOARD = {
-    "student": {
-        "user_id": "demo-student",
-        "full_name": "Arjun Nair (Sample Student)",
-        "email": "arjun.student@vayanamitra.edu",
-        "grade_level": "Class 4",
-        "mode": "Demo Preview Data",
-    },
-    "summary": {
-        "completed_count": 7,
-        "avg_accuracy": 91.4,
-        "total_time_sec": 148,
-        "difficult_count": 4,
-    },
-    "level_breakdown": {"letter": 2, "word": 4, "sentence": 1},
-    "difficult_units": [
-        {"grapheme": "ദ്യാ", "error_count": 4},
-        {"grapheme": "സ്കാ", "error_count": 3},
-        {"grapheme": "ന്ദ്ര", "error_count": 2},
-        {"grapheme": "ല്ല്", "error_count": 1},
-    ],
-    "attempts": [
-        {
-            "attempt_id": 101,
-            "accuracy_score": 95,
-            "time_taken_sec": 18,
-            "status": "completed",
-            "reading_exercises": {"level": "word", "malayalam_text": "വിദ്യാലയം"},
-        },
-        {
-            "attempt_id": 102,
-            "accuracy_score": 88,
-            "time_taken_sec": 24,
-            "status": "completed",
-            "reading_exercises": {"level": "word", "malayalam_text": "നമസ്കാരം"},
-        },
-        {
-            "attempt_id": 103,
-            "accuracy_score": 92,
-            "time_taken_sec": 31,
-            "status": "completed",
-            "reading_exercises": {"level": "sentence", "malayalam_text": "കുട്ടികൾ പുസ്തകം വായിക്കുന്നു."},
-        },
-        {
-            "attempt_id": 104,
-            "accuracy_score": 100,
-            "time_taken_sec": 14,
-            "status": "completed",
-            "reading_exercises": {"level": "letter", "malayalam_text": "അ ആ ഇ ഈ ഉ ഊ"},
-        },
-    ],
-}
+# Per-user isolated fallback store (used only if Supabase keys are offline)
+_LOCAL_USER_SPACES: dict[str, dict] = {}
 
 
-def _collect_dashboard_data(user_id: str | None) -> dict:
+def _get_local_space(user_id: str) -> dict:
+    if user_id not in _LOCAL_USER_SPACES:
+        _LOCAL_USER_SPACES[user_id] = {
+            "profile": {
+                "user_id": user_id,
+                "full_name": "Student",
+                "email": "",
+                "role": "student",
+                "grade_level": "Class 4",
+                "paper_theme": "cream",
+                "font_size": 38,
+                "font_family": "Noto Sans Malayalam",
+            },
+            "attempts": [],
+            "difficult_units": [],
+        }
+    return _LOCAL_USER_SPACES[user_id]
+
+
+def _collect_dashboard_data(user_id: str) -> dict:
     sb = get_supabase()
-    if not sb or not user_id or user_id == "demo-student":
-        return DEMO_DASHBOARD
+    if sb:
+        user_res = sb.table("users").select("*").eq("user_id", user_id).execute()
+        student = (
+            user_res.data[0]
+            if user_res.data
+            else {"user_id": user_id, "full_name": "Student", "email": "", "grade_level": "N/A"}
+        )
+        student["mode"] = "Isolated Supabase Workspace"
 
-    user_res = sb.table("users").select("*").eq("user_id", user_id).execute()
-    student = (
-        user_res.data[0]
-        if user_res.data
-        else {"user_id": user_id, "full_name": "Student", "email": "", "grade_level": "N/A"}
-    )
-    student["mode"] = "Live Supabase Data"
+        att_res = (
+            sb.table("reading_attempts")
+            .select("*, reading_exercises(level, malayalam_text, difficulty_tag)")
+            .eq("user_id", user_id)
+            .order("attempted_at", desc=True)
+            .execute()
+        )
+        attempts = att_res.data or []
 
-    att_res = (
-        sb.table("reading_attempts")
-        .select("*, reading_exercises(level, malayalam_text, difficulty_tag)")
-        .eq("user_id", user_id)
-        .order("attempted_at", desc=True)
-        .execute()
-    )
-    attempts = att_res.data or []
-
-    diff_res = (
-        sb.table("difficult_units")
-        .select("*")
-        .eq("user_id", user_id)
-        .order("error_count", desc=True)
-        .execute()
-    )
-    difficult_units = diff_res.data or []
+        diff_res = (
+            sb.table("difficult_units")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("error_count", desc=True)
+            .execute()
+        )
+        difficult_units = diff_res.data or []
+    else:
+        space = _get_local_space(user_id)
+        student = dict(space["profile"])
+        student["mode"] = "Isolated Local Workspace"
+        attempts = space["attempts"]
+        difficult_units = space["difficult_units"]
 
     completed = [a for a in attempts if a.get("status") == "completed"]
     avg_acc = (
@@ -147,6 +121,48 @@ def health():
         "project": "VAYANAMITRA",
         "database": "connected" if sb else "fallback_local",
     }), 200
+
+
+@app.route("/api/profile", methods=["GET", "POST", "PATCH"])
+def handle_profile():
+    sb = get_supabase()
+    data = request.get_json(silent=True) or {}
+    user_id = request.args.get("user_id") or data.get("user_id")
+    if not user_id:
+        return jsonify({"error": "user_id is required"}), 400
+
+    if request.method == "GET":
+        if sb:
+            res = sb.table("users").select("*").eq("user_id", user_id).execute()
+            if res.data:
+                return jsonify({"profile": res.data[0]}), 200
+            return jsonify({"profile": None}), 200
+        return jsonify({"profile": _get_local_space(user_id)["profile"]}), 200
+
+    # Upsert or update personal workspace profile & visual preferences
+    allowed_fields = {
+        "full_name",
+        "email",
+        "role",
+        "grade_level",
+        "paper_theme",
+        "font_size",
+        "font_family",
+    }
+    updates = {k: v for k, v in data.items() if k in allowed_fields and v is not None}
+
+    if sb:
+        existing = sb.table("users").select("*").eq("user_id", user_id).execute()
+        if existing.data:
+            res = sb.table("users").update(updates).eq("user_id", user_id).execute()
+        else:
+            insert_payload = {"user_id": user_id, **updates}
+            res = sb.table("users").insert(insert_payload).execute()
+        return jsonify({"profile": res.data[0] if res.data else updates}), 200
+
+    space = _get_local_space(user_id)
+    space["profile"].update(updates)
+    return jsonify({"profile": space["profile"]}), 200
 
 
 @app.route("/api/exercises", methods=["GET", "POST"])
@@ -238,55 +254,74 @@ def tts():
 @app.route("/api/attempts", methods=["GET", "POST"])
 def handle_attempts():
     sb = get_supabase()
-    if not sb:
-        return jsonify({"error": "Supabase is not configured in backend/.env"}), 503
 
     if request.method == "GET":
         user_id = request.args.get("user_id")
         if not user_id:
             return jsonify({"error": "user_id is required"}), 400
-        res = (
-            sb.table("reading_attempts")
-            .select("*, reading_exercises(level, malayalam_text, difficulty_tag)")
-            .eq("user_id", user_id)
-            .order("attempted_at", desc=True)
-            .execute()
-        )
-        return jsonify({"attempts": res.data or []}), 200
+        if sb:
+            res = (
+                sb.table("reading_attempts")
+                .select("*, reading_exercises(level, malayalam_text, difficulty_tag)")
+                .eq("user_id", user_id)
+                .order("attempted_at", desc=True)
+                .execute()
+            )
+            return jsonify({"attempts": res.data or []}), 200
+        return jsonify({"attempts": _get_local_space(user_id)["attempts"]}), 200
 
     data = request.get_json(silent=True) or {}
+    user_id = data.get("user_id")
+    exercise_id = data.get("exercise_id")
+    if not user_id or not exercise_id:
+        return jsonify({"error": "user_id and exercise_id are required"}), 400
+
     payload = {
-        "user_id": data.get("user_id"),
-        "exercise_id": data.get("exercise_id"),
+        "user_id": user_id,
+        "exercise_id": exercise_id,
         "accuracy_score": data.get("accuracy_score", 100.0),
         "time_taken_sec": data.get("time_taken_sec", 0),
         "status": data.get("status", "completed"),
     }
-    if not payload["user_id"] or not payload["exercise_id"]:
-        return jsonify({"error": "user_id and exercise_id are required"}), 400
 
-    res = sb.table("reading_attempts").insert(payload).execute()
-    return jsonify({"attempt": res.data[0] if res.data else payload}), 201
+    if sb:
+        res = sb.table("reading_attempts").insert(payload).execute()
+        return jsonify({"attempt": res.data[0] if res.data else payload}), 201
+
+    space = _get_local_space(user_id)
+    ex_meta = next((e for e in DEFAULT_EXERCISES if e["exercise_id"] == exercise_id), {})
+    local_record = {
+        **payload,
+        "attempt_id": len(space["attempts"]) + 1,
+        "attempted_at": datetime.now(timezone.utc).isoformat(),
+        "reading_exercises": {
+            "level": ex_meta.get("level", "word"),
+            "malayalam_text": ex_meta.get("malayalam_text", ""),
+            "difficulty_tag": ex_meta.get("difficulty_tag", "custom"),
+        },
+    }
+    space["attempts"].insert(0, local_record)
+    return jsonify({"attempt": local_record}), 201
 
 
 @app.route("/api/difficult-units", methods=["GET", "POST", "DELETE"])
 def handle_difficult_units():
     sb = get_supabase()
-    if not sb:
-        return jsonify({"error": "Supabase is not configured in backend/.env"}), 503
 
     if request.method == "GET":
         user_id = request.args.get("user_id")
         if not user_id:
             return jsonify({"error": "user_id is required"}), 400
-        res = (
-            sb.table("difficult_units")
-            .select("*")
-            .eq("user_id", user_id)
-            .order("error_count", desc=True)
-            .execute()
-        )
-        return jsonify({"units": res.data or []}), 200
+        if sb:
+            res = (
+                sb.table("difficult_units")
+                .select("*")
+                .eq("user_id", user_id)
+                .order("error_count", desc=True)
+                .execute()
+            )
+            return jsonify({"units": res.data or []}), 200
+        return jsonify({"units": _get_local_space(user_id)["difficult_units"]}), 200
 
     data = request.get_json(silent=True) or {}
     user_id = data.get("user_id")
@@ -294,35 +329,49 @@ def handle_difficult_units():
     if not user_id or not grapheme:
         return jsonify({"error": "user_id and grapheme are required"}), 400
 
+    if sb:
+        if request.method == "DELETE":
+            sb.table("difficult_units").delete().eq("user_id", user_id).eq("grapheme", grapheme).execute()
+            return jsonify({"deleted": grapheme}), 200
+
+        existing = (
+            sb.table("difficult_units")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("grapheme", grapheme)
+            .execute()
+        )
+        if existing.data:
+            new_count = existing.data[0]["error_count"] + 1
+            res = (
+                sb.table("difficult_units")
+                .update({
+                    "error_count": new_count,
+                    "last_practiced": datetime.now(timezone.utc).isoformat(),
+                })
+                .eq("unit_id", existing.data[0]["unit_id"])
+                .execute()
+            )
+        else:
+            res = (
+                sb.table("difficult_units")
+                .insert({"user_id": user_id, "grapheme": grapheme, "error_count": 1})
+                .execute()
+            )
+        return jsonify({"unit": res.data[0] if res.data else None}), 200
+
+    space = _get_local_space(user_id)
     if request.method == "DELETE":
-        sb.table("difficult_units").delete().eq("user_id", user_id).eq("grapheme", grapheme).execute()
+        space["difficult_units"] = [u for u in space["difficult_units"] if u["grapheme"] != grapheme]
         return jsonify({"deleted": grapheme}), 200
 
-    existing = (
-        sb.table("difficult_units")
-        .select("*")
-        .eq("user_id", user_id)
-        .eq("grapheme", grapheme)
-        .execute()
-    )
-    if existing.data:
-        new_count = existing.data[0]["error_count"] + 1
-        res = (
-            sb.table("difficult_units")
-            .update({
-                "error_count": new_count,
-                "last_practiced": datetime.now(timezone.utc).isoformat(),
-            })
-            .eq("unit_id", existing.data[0]["unit_id"])
-            .execute()
-        )
-    else:
-        res = (
-            sb.table("difficult_units")
-            .insert({"user_id": user_id, "grapheme": grapheme, "error_count": 1})
-            .execute()
-        )
-    return jsonify({"unit": res.data[0] if res.data else None}), 200
+    for u in space["difficult_units"]:
+        if u["grapheme"] == grapheme:
+            u["error_count"] += 1
+            return jsonify({"unit": u}), 200
+    new_u = {"grapheme": grapheme, "error_count": 1}
+    space["difficult_units"].append(new_u)
+    return jsonify({"unit": new_u}), 200
 
 
 @app.route("/api/students", methods=["GET"])
@@ -337,24 +386,32 @@ def list_students():
             .execute()
         )
         students = res.data or []
-    students.append({
-        "user_id": "demo-student",
-        "full_name": "Arjun Nair (Sample Student)",
-        "email": "arjun.student@vayanamitra.edu",
-        "grade_level": "Class 4",
-    })
+    else:
+        for uid, space in _LOCAL_USER_SPACES.items():
+            prof = space["profile"]
+            if prof.get("role") == "student":
+                students.append({
+                    "user_id": uid,
+                    "full_name": prof.get("full_name", "Student"),
+                    "email": prof.get("email", ""),
+                    "grade_level": prof.get("grade_level", "Class 4"),
+                })
     return jsonify({"students": students}), 200
 
 
 @app.route("/api/dashboard", methods=["GET"])
 def get_dashboard():
-    user_id = request.args.get("user_id") or "demo-student"
+    user_id = request.args.get("user_id")
+    if not user_id:
+        return jsonify({"error": "user_id is required"}), 400
     return jsonify(_collect_dashboard_data(user_id)), 200
 
 
 @app.route("/api/report/pdf", methods=["GET"])
 def export_pdf_report():
-    user_id = request.args.get("user_id") or "demo-student"
+    user_id = request.args.get("user_id")
+    if not user_id:
+        return jsonify({"error": "user_id is required"}), 400
     dash = _collect_dashboard_data(user_id)
     pdf_stream = build_progress_pdf(
         student_info=dash["student"],
@@ -366,7 +423,7 @@ def export_pdf_report():
         pdf_stream,
         mimetype="application/pdf",
         as_attachment=True,
-        download_name="VAYANAMITRA_Progress_Report.pdf",
+        download_name=f"VAYANAMITRA_{dash['student'].get('full_name', 'Student')}_Report.pdf",
     )
 
 
@@ -391,6 +448,19 @@ def generate_quiz():
     word_pool = [e for e in pool if len(e["malayalam_text"].split()) <= 3] or pool
     puzzles = [build_syllable_puzzle(ex) for ex in word_pool]
     return jsonify({"puzzles": puzzles}), 200
+
+
+@app.route("/api/orthography/generate", methods=["GET"])
+def generate_orthography():
+    sb = get_supabase()
+    if sb:
+        res = sb.table("reading_exercises").select("*").neq("level", "letter").execute()
+        pool = res.data or [e for e in DEFAULT_EXERCISES if e["level"] != "letter"]
+    else:
+        pool = [e for e in DEFAULT_EXERCISES if e["level"] != "letter"]
+
+    drills = build_orthography_drill(pool)
+    return jsonify({"drills": drills}), 200
 
 
 if __name__ == "__main__":
