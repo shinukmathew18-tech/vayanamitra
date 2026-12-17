@@ -3,6 +3,7 @@ import AksharamalaChart from "./components/AksharamalaChart";
 import DailySession from "./components/DailySession";
 import DictationTrainer from "./components/DictationTrainer";
 import ExerciseManager from "./components/ExerciseManager";
+import FlashcardTrainer from "./components/FlashcardTrainer";
 import LoginPage from "./components/LoginPage";
 import ProgressDashboard from "./components/ProgressDashboard";
 import RevisionTrainer from "./components/RevisionTrainer";
@@ -385,6 +386,9 @@ export default function App() {
               <button onClick={() => setActiveTab("aksharamala")} className={navBtnClass("aksharamala")}>
                 Aksharamala
               </button>
+              <button onClick={() => setActiveTab("flashcards")} className={navBtnClass("flashcards")}>
+                Flashcards
+              </button>
               <button onClick={() => setActiveTab("story")} className={navBtnClass("story")}>
                 Story Mode
               </button>
@@ -494,6 +498,8 @@ export default function App() {
           />
         ) : activeTab === "aksharamala" ? (
           <AksharamalaChart onFlagDifficult={flagDifficult} />
+        ) : activeTab === "flashcards" ? (
+          <FlashcardTrainer onFlagDifficult={flagDifficult} />
         ) : activeTab === "speak" ? (
           <SpeechPractice
             userId={activeUser.id}
