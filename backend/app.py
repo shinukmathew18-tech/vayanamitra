@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
+from links_routes import register_link_routes
 from services.orthography_generator import build_orthography_drill
 from services.pdf_report import build_progress_pdf
 from services.quiz_generator import build_syllable_puzzle
@@ -15,6 +16,10 @@ load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
+
+_initial_supabase = get_supabase()
+if _initial_supabase:
+    register_link_routes(app, _initial_supabase)
 
 DEFAULT_EXERCISES = [
     {"exercise_id": 1, "level": "letter", "malayalam_text": "അ ആ ഇ ഈ ഉ ഊ", "difficulty_tag": "vowels"},

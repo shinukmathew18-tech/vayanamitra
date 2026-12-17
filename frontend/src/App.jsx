@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import AksharamalaChart from "./components/AksharamalaChart";
+import ConnectionsPanel from "./components/ConnectionsPanel";
 import DailySession from "./components/DailySession";
 import DictationTrainer from "./components/DictationTrainer";
 import ExerciseManager from "./components/ExerciseManager";
 import FlashcardTrainer from "./components/FlashcardTrainer";
 import LoginPage from "./components/LoginPage";
+import ParentDashboard from "./components/ParentDashboard";
 import ProgressDashboard from "./components/ProgressDashboard";
 import RevisionTrainer from "./components/RevisionTrainer";
 import RhymeTrainer from "./components/RhymeTrainer";
@@ -42,6 +44,7 @@ function getStudentBadge(completedCount) {
 export default function App() {
   const [activeUser, setActiveUser] = useState(null); // { id, email }
   const [profile, setProfile] = useState(null);
+  const [selectedStudent, setSelectedStudent] = useState(null); // used by teachers
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState("reader");
@@ -66,7 +69,9 @@ export default function App() {
   const [activeSyllable, setActiveSyllable] = useState("");
   const [error, setError] = useState("");
 
-  const isStudentAccount = profile?.role === "student";
+  const normalizedRole = (profile?.role || "").trim().toLowerCase();
+  const isStudentAccount = normalizedRole === "student";
+  const isParentAccount = normalizedRole === "parent";
   const badge = getStudentBadge(completedCount);
 
   const loadUserWorkspace = async (userId, fallbackProfile = null) => {
@@ -79,20 +84,20 @@ export default function App() {
         fetch(`${API_BASE}/difficult-units?user_id=${encodeURIComponent(userId)}`),
       ]);
 
+      let resolvedProf = fallbackProfile;
       if (profRes.ok) {
         const profData = await profRes.json();
-        const resolvedProf = profData.profile || fallbackProfile;
-        if (resolvedProf) {
-          setProfile(resolvedProf);
-          if (resolvedProf.font_size) setFontSize(Number(resolvedProf.font_size));
-          if (resolvedProf.font_family) setFontFamily(resolvedProf.font_family);
-          if (resolvedProf.paper_theme) {
-            const matchedTheme = PAPER_THEMES.find((t) => t.id === resolvedProf.paper_theme);
-            if (matchedTheme) setPaperTheme(matchedTheme);
-          }
+        resolvedProf = profData.profile || fallbackProfile;
+      }
+
+      if (resolvedProf) {
+        setProfile(resolvedProf);
+        if (resolvedProf.font_size) setFontSize(Number(resolvedProf.font_size));
+        if (resolvedProf.font_family) setFontFamily(resolvedProf.font_family);
+        if (resolvedProf.paper_theme) {
+          const matchedTheme = PAPER_THEMES.find((t) => t.id === resolvedProf.paper_theme);
+          if (matchedTheme) setPaperTheme(matchedTheme);
         }
-      } else if (fallbackProfile) {
-        setProfile(fallbackProfile);
       }
 
       if (attRes.ok) {
@@ -109,7 +114,9 @@ export default function App() {
         setDifficultUnits([]);
       }
     } catch {
-      if (fallbackProfile) setProfile(fallbackProfile);
+      if (fallbackProfile) {
+        setProfile(fallbackProfile);
+      }
     }
   };
 
@@ -159,6 +166,7 @@ export default function App() {
   const handleLoginSuccess = ({ user, profile: loggedProfile }) => {
     setActiveUser(user);
     setProfile(loggedProfile);
+    setSelectedStudent(null);
     setActiveTab("reader");
     localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify({ user, profile: loggedProfile }));
     loadUserWorkspace(user.id, loggedProfile);
@@ -171,6 +179,7 @@ export default function App() {
     localStorage.removeItem(LOCAL_SESSION_KEY);
     setActiveUser(null);
     setProfile(null);
+    setSelectedStudent(null);
     setCompletedCount(0);
     setDifficultUnits([]);
     setActiveTab("reader");
@@ -227,10 +236,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activeUser) {
+    if (activeUser && !isParentAccount) {
       fetchExercises();
     }
-  }, [level, activeUser]);
+  }, [level, activeUser, isParentAccount]);
 
   const playAudio = async (spokenText, slow = false) => {
     if (!spokenText?.trim()) return;
@@ -322,6 +331,38 @@ export default function App() {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
+  // Dedicated Parent Progress Portal (no student reading workspace or games)
+  if (isParentAccount) {
+    return (
+      <div className="min-h-screen bg-slate-50 text-slate-900">
+        <nav className="bg-white border-b border-slate-200 px-6 py-4">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-bold text-blue-950 tracking-tight">
+                VAYANAMITRA
+              </h1>
+              <p className="text-xs text-slate-500">
+                Parent Progress Portal • {profile?.full_name || activeUser.email}
+              </p>
+            </div>
+            <div className="flex items-center gap-2.5 text-xs font-semibold">
+              <span className="text-slate-600 hidden sm:inline">{activeUser.email}</span>
+              <button
+                onClick={handleSignOut}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 transition"
+              >
+                Switch User / Sign Out
+              </button>
+            </div>
+          </div>
+        </nav>
+        <main className="max-w-5xl mx-auto p-6">
+          <ParentDashboard parentUser={activeUser} />
+        </main>
+      </div>
+    );
+  }
+
   const totalSyllables = segmented
     ? segmented.words.reduce((acc, w) => acc + w.syllables.length, 0)
     : 0;
@@ -336,6 +377,14 @@ export default function App() {
     }`;
 
   const displayName = profile?.full_name || activeUser.email;
+  const dashboardUserId =
+    !isStudentAccount && selectedStudent?.user_id
+      ? selectedStudent.user_id
+      : activeUser.id;
+  const dashboardDisplayName =
+    !isStudentAccount && selectedStudent?.full_name
+      ? selectedStudent.full_name
+      : displayName;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -350,14 +399,19 @@ export default function App() {
                 <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-950 border border-blue-200">
                   {displayName}&apos;s Space
                 </span>
-                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
-                  {badge.label}
-                </span>
+                {isStudentAccount && (
+                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
+                    {badge.label}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500">
                 Personal Malayalam Reading Workspace • {profile?.role || "student"}
-                {profile?.grade_level && profile.grade_level !== "N/A"
+                {profile?.grade_level && profile.grade_level !== "N/A" && isStudentAccount
                   ? ` (${profile.grade_level})`
+                  : ""}
+                {!isStudentAccount && selectedStudent
+                  ? ` • Viewing: ${selectedStudent.full_name}`
                   : ""}
               </p>
             </div>
@@ -436,6 +490,9 @@ export default function App() {
                   Exercise Studio
                 </button>
               )}
+              <button onClick={() => setActiveTab("connections")} className={navBtnClass("connections")}>
+                Connections
+              </button>
               <button onClick={() => setActiveTab("dashboard")} className={navBtnClass("dashboard")}>
                 My Progress &amp; Reports
               </button>
@@ -452,12 +509,39 @@ export default function App() {
             onFlagDifficult={flagDifficult}
             onProgressSaved={() => loadUserWorkspace(activeUser.id)}
           />
-        ) : activeTab === "dashboard" ? (
-          <ProgressDashboard
+        ) : activeTab === "connections" ? (
+          <ConnectionsPanel
             currentUserId={activeUser.id}
             userRole={profile?.role || "student"}
-            userFullName={displayName}
+            connectCode={profile?.connect_code}
+            selectedStudentId={selectedStudent?.user_id}
+            onSelectStudent={(student) => {
+              setSelectedStudent(student);
+              setActiveTab("dashboard");
+            }}
           />
+        ) : activeTab === "dashboard" ? (
+          <div className="space-y-4">
+            {!isStudentAccount && selectedStudent && (
+              <div className="bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-blue-950">
+                  Viewing progress for connected student: {selectedStudent.full_name} ({selectedStudent.email})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("connections")}
+                  className="font-bold text-blue-800 underline"
+                >
+                  Switch Student
+                </button>
+              </div>
+            )}
+            <ProgressDashboard
+              currentUserId={dashboardUserId}
+              userRole={profile?.role || "student"}
+              userFullName={dashboardDisplayName}
+            />
+          </div>
         ) : activeTab === "exercises" && !isStudentAccount ? (
           <ExerciseManager exercises={exercises} onExercisesUpdated={fetchExercises} />
         ) : activeTab === "quiz" ? (
