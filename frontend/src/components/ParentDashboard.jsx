@@ -1,359 +1,412 @@
-import { useEffect, useState } from "react";
-import ConnectionsPanel from "./ConnectionsPanel";
+import { useEffect, useRef, useState } from "react";
+import Chart from "chart.js/auto";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
 
 function formatDuration(totalSec = 0) {
-  const sec = Math.max(0, Number(totalSec) || 0);
-  const hours = Math.floor(sec / 3600);
-  const minutes = Math.floor((sec % 3600) / 60);
-  const remSec = sec % 60;
-
-  if (hours > 0) return `${hours} hr ${minutes} min`;
-  if (minutes > 0) return `${minutes} min ${remSec} sec`;
-  return `${remSec} sec`;
+  const sec = Math.max(0, Math.round(Number(totalSec) || 0));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins === 0) return `${rem}s`;
+  return `${mins}m ${rem}s`;
 }
 
-function formatDate(iso) {
-  if (!iso) return "";
+function formatDate(isoStr) {
+  if (!isoStr) return "—";
   try {
-    return new Date(iso).toLocaleString("en-IN", {
-      day: "numeric",
+    return new Date(isoStr).toLocaleString("en-IN", {
+      day: "2-digit",
       month: "short",
-      hour: "numeric",
+      hour: "2-digit",
       minute: "2-digit",
     });
   } catch {
-    return iso;
+    return "—";
   }
 }
 
-export default function ParentDashboard({ parentUser }) {
-  const [children, setChildren] = useState([]);
-  const [selectedChild, setSelectedChild] = useState(null);
-  const [dashData, setDashData] = useState(null);
-  const [loadingList, setLoadingList] = useState(true);
-  const [loadingDash, setLoadingDash] = useState(false);
-  const [showManageLinks, setShowManageLinks] = useState(false);
+export default function ParentDashboard({ userId, studentName = "Student", role = "student" }) {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [downloading, setDownloading] = useState(false);
 
-  const fetchChildren = async () => {
-    if (!parentUser?.id) return;
-    setLoadingList(true);
+  const barCanvasRef = useRef(null);
+  const lineCanvasRef = useRef(null);
+  const barChartRef = useRef(null);
+  const lineChartRef = useRef(null);
+
+  const fetchDashboard = async () => {
+    if (!userId) return;
+    setLoading(true);
     setError("");
     try {
-      const res = await fetch(
-        `${API_BASE}/links?user_id=${encodeURIComponent(parentUser.id)}&role=parent`
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not load linked children.");
-
-      const list = data.connections || [];
-      setChildren(list);
-
-      if (list.length > 0) {
-        setSelectedChild((prev) =>
-          prev && list.some((c) => c.user_id === prev.user_id) ? prev : list[0]
-        );
-      } else {
-        setSelectedChild(null);
-        setDashData(null);
+      const res = await fetch(`${API_BASE}/dashboard?user_id=${encodeURIComponent(userId)}`);
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json.error || "Failed to load dashboard data.");
       }
+      setData(json);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Could not connect to backend (port 5000).");
     } finally {
-      setLoadingList(false);
+      setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchChildren();
-  }, [parentUser?.id]);
+    fetchDashboard();
+  }, [userId]);
 
+  // Render / update Chart.js charts whenever dashboard data changes
   useEffect(() => {
-    if (!selectedChild?.user_id) return;
-    const loadChildProgress = async () => {
-      setLoadingDash(true);
-      setError("");
-      try {
-        const res = await fetch(
-          `${API_BASE}/dashboard?user_id=${encodeURIComponent(selectedChild.user_id)}`
-        );
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not load child progress.");
-        setDashData(data);
-      } catch (err) {
-        setError(err.message);
-      } finally {
-        setLoadingDash(false);
+    if (!data) return;
+
+    // 1. Bar Chart: Activity Breakdown by Level
+    if (barChartRef.current) {
+      barChartRef.current.destroy();
+      barChartRef.current = null;
+    }
+    if (barCanvasRef.current) {
+      const breakdown = data.level_breakdown || { letter: 0, word: 0, sentence: 0 };
+      barChartRef.current = new Chart(barCanvasRef.current, {
+        type: "bar",
+        data: {
+          labels: ["Letters", "Words", "Sentences / Exams"],
+          datasets: [
+            {
+              label: "Completed Activities",
+              data: [
+                breakdown.letter || 0,
+                breakdown.word || 0,
+                breakdown.sentence || 0,
+              ],
+              backgroundColor: ["#38BDF8", "#34D399", "#818CF8"],
+              borderRadius: 10,
+              maxBarThickness: 56,
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+          },
+          scales: {
+            y: {
+              beginAtZero: true,
+              ticks: { stepSize: 1, precision: 0 },
+              grid: { color: "rgba(148, 163, 184, 0.2)" },
+            },
+            x: {
+              grid: { display: false },
+            },
+          },
+        },
+      });
+    }
+
+    // 2. Line Chart: Sentence Builder Exam Accuracy Trend
+    if (lineChartRef.current) {
+      lineChartRef.current.destroy();
+      lineChartRef.current = null;
+    }
+    const summaries = [...(data.sentence_summaries || [])].reverse();
+    if (lineCanvasRef.current && summaries.length > 0) {
+      lineChartRef.current = new Chart(lineCanvasRef.current, {
+        type: "line",
+        data: {
+          labels: summaries.map((s, idx) => `${(s.set_id || `S${idx + 1}`).toUpperCase()}`),
+          datasets: [
+            {
+              label: "Accuracy (%)",
+              data: summaries.map((s) => Math.round(Number(s.accuracy_score) || 0)),
+              borderColor: "#1E3A8A",
+              backgroundColor: "rgba(30, 58, 138, 0.12)",
+              pointBackgroundColor: "#1E3A8A",
+              pointRadius: 5,
+              borderWidth: 3,
+              fill: true,
+              tension: 0.3,
+            },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+          },
+          scales: {
+            y: {
+              beginAtZero: true,
+              max: 100,
+              ticks: { callback: (val) => `${val}%` },
+              grid: { color: "rgba(148, 163, 184, 0.2)" },
+            },
+            x: {
+              grid: { display: false },
+            },
+          },
+        },
+      });
+    }
+
+    return () => {
+      if (barChartRef.current) {
+        barChartRef.current.destroy();
+        barChartRef.current = null;
+      }
+      if (lineChartRef.current) {
+        lineChartRef.current.destroy();
+        lineChartRef.current = null;
       }
     };
-    loadChildProgress();
-  }, [selectedChild?.user_id]);
+  }, [data]);
 
-  const summary = dashData?.summary || {
-    completed_count: 0,
-    avg_accuracy: 0,
-    total_time_sec: 0,
-    difficult_count: 0,
-  };
-  const levels = dashData?.level_breakdown || { letter: 0, word: 0, sentence: 0 };
-  const attempts = dashData?.attempts || [];
-  const completedAttempts = attempts.filter((a) => a.status === "completed");
-  const difficultUnits = dashData?.difficult_units || [];
-
-  // Unique newly learned words/letters from completed attempts
-  const learnedItems = Array.from(
-    new Map(
-      completedAttempts
-        .filter((a) => a.reading_exercises?.malayalam_text)
-        .map((a) => [
-          a.reading_exercises.malayalam_text,
-          {
-            text: a.reading_exercises.malayalam_text,
-            level: a.reading_exercises.level,
-            accuracy: a.accuracy_score,
-          },
-        ])
-    ).values()
-  );
-
-  const handleDownloadPdf = () => {
-    if (!selectedChild?.user_id) return;
-    window.open(
-      `${API_BASE}/report/pdf?user_id=${encodeURIComponent(selectedChild.user_id)}`,
-      "_blank"
-    );
+  const handleDownloadPdf = async () => {
+    if (!userId) return;
+    setDownloading(true);
+    try {
+      const res = await fetch(`${API_BASE}/report/pdf?user_id=${encodeURIComponent(userId)}`);
+      if (!res.ok) throw new Error("PDF generation failed.");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `vayanamitra_report_${userId.slice(0, 8)}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message || "Could not download PDF report.");
+    } finally {
+      setDownloading(false);
+    }
   };
 
-  if (loadingList) {
+  if (loading) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm font-semibold text-slate-600">
-        Loading your child&apos;s progress...
+      <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center text-sm font-bold text-slate-600">
+        Loading progress dashboard...
       </div>
     );
   }
 
+  if (error) {
+    return (
+      <div className="bg-rose-50 rounded-3xl border border-rose-200 p-6 text-center space-y-3">
+        <p className="text-sm font-bold text-rose-800">⚠️ {error}</p>
+        <button
+          type="button"
+          onClick={fetchDashboard}
+          className="px-4 py-2 rounded-xl bg-blue-900 text-white text-xs font-bold hover:bg-blue-950"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  const summary = data?.summary || {};
+  const attempts = data?.attempts || [];
+  const sentenceSummaries = data?.sentence_summaries || [];
+  const difficultUnits = data?.difficult_units || [];
+
   return (
-    <div className="space-y-6">
-      {/* Top Bar: Child Selector & Manage Connection */}
-      <section className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
+    <section className="bg-[#FDF6E3] rounded-3xl border-2 border-slate-200 p-6 space-y-6 shadow-sm">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-bold text-blue-950">
-            {selectedChild
-              ? `${selectedChild.full_name} — Learning Overview`
-              : "Connect Your Child"}
+          <h2 className="text-2xl font-black text-blue-950">
+            {role === "student" ? "My Progress & Reports" : `${studentName}'s Progress Dashboard`}
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            {selectedChild
-              ? `${selectedChild.grade_level || "Student"} • ${selectedChild.email}`
-              : "Enter your child's Connect Code or email to start tracking their reading progress."}
+          <p className="text-xs sm:text-sm font-semibold text-slate-600 mt-0.5">
+            Real-time reading accuracy, Sentence Builder exam scores, and flagged difficult letters.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {children.length > 1 && (
-            <select
-              value={selectedChild?.user_id || ""}
-              onChange={(e) => {
-                const found = children.find((c) => c.user_id === e.target.value);
-                if (found) setSelectedChild(found);
-              }}
-              className="rounded-xl border border-slate-300 px-3 py-2 text-xs font-bold text-slate-800 bg-slate-50"
-            >
-              {children.map((c) => (
-                <option key={c.user_id} value={c.user_id}>
-                  {c.full_name} ({c.grade_level || "Student"})
-                </option>
-              ))}
-            </select>
-          )}
-
-          {selectedChild && (
-            <button
-              type="button"
-              onClick={handleDownloadPdf}
-              className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition"
-            >
-              Download PDF Report
-            </button>
-          )}
-
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => setShowManageLinks((s) => !s)}
-            className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-300 transition"
+            onClick={fetchDashboard}
+            className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 text-xs font-extrabold hover:bg-slate-100"
           >
-            {showManageLinks ? "Hide Connections" : "+ Add / Manage Child"}
+            ↻ Refresh
+          </button>
+          <button
+            type="button"
+            disabled={downloading}
+            onClick={handleDownloadPdf}
+            className="px-4 py-2 rounded-xl bg-blue-900 hover:bg-blue-950 disabled:opacity-60 text-white text-xs font-extrabold"
+          >
+            {downloading ? "Generating PDF..." : "⬇ Download PDF Report"}
           </button>
         </div>
-      </section>
+      </div>
 
-      {error && (
-        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold">
-          {error}
+      {/* KPI Summary Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <p className="text-[11px] font-bold text-slate-500 uppercase">Completed</p>
+          <p className="text-2xl font-black text-blue-950">{summary.completed_count ?? 0}</p>
         </div>
-      )}
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <p className="text-[11px] font-bold text-slate-500 uppercase">Reading Acc.</p>
+          <p className="text-2xl font-black text-emerald-700">{summary.avg_accuracy ?? 0}%</p>
+        </div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <p className="text-[11px] font-bold text-slate-500 uppercase">Sentence Exams</p>
+          <p className="text-2xl font-black text-indigo-700">
+            {summary.sentence_exams_taken ?? 0}
+            <span className="text-xs font-bold text-slate-400 ml-1">
+              ({summary.sentence_avg_accuracy ?? 0}%)
+            </span>
+          </p>
+        </div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <p className="text-[11px] font-bold text-slate-500 uppercase">Time Spent</p>
+          <p className="text-2xl font-black text-amber-700">
+            {formatDuration(summary.total_time_sec)}
+          </p>
+        </div>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1 col-span-2 lg:col-span-1">
+          <p className="text-[11px] font-bold text-slate-500 uppercase">Difficult Units</p>
+          <p className="text-2xl font-black text-rose-700">{summary.difficult_count ?? 0}</p>
+        </div>
+      </div>
 
-      {/* Show Connect Panel automatically if no child linked OR when toggled */}
-      {(children.length === 0 || showManageLinks) && (
-        <ConnectionsPanel
-          currentUserId={parentUser.id}
-          userRole="parent"
-          selectedStudentId={selectedChild?.user_id}
-          onSelectStudent={(student) => {
-            setSelectedChild(student);
-            setShowManageLinks(false);
-            fetchChildren();
-          }}
-        />
-      )}
-
-      {/* Child Progress View */}
-      {selectedChild && (
-        loadingDash ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs font-semibold text-slate-500">
-            Fetching reading activity for {selectedChild.full_name}...
+      {/* Charts Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+          <h3 className="text-sm font-black text-blue-950">📊 Activity Breakdown by Level</h3>
+          <div className="h-56">
+            <canvas ref={barCanvasRef} />
           </div>
-        ) : (
-          <>
-            {/* 4 Key Summary Cards */}
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-                <p className="text-[11px] font-bold uppercase text-slate-500">Time Spent on App</p>
-                <p className="text-2xl font-black text-blue-950 mt-1">
-                  {formatDuration(summary.total_time_sec)}
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">Total active reading time</p>
-              </div>
+        </div>
 
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-                <p className="text-[11px] font-bold uppercase text-slate-500">Activities Completed</p>
-                <p className="text-2xl font-black text-emerald-700 mt-1">
-                  {summary.completed_count}
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">
-                  {levels.letter} letters • {levels.word} words • {levels.sentence} sentences
-                </p>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-                <p className="text-[11px] font-bold uppercase text-slate-500">Average Accuracy</p>
-                <p className="text-2xl font-black text-indigo-700 mt-1">
-                  {summary.avg_accuracy}%
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">Across completed sessions</p>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-                <p className="text-[11px] font-bold uppercase text-slate-500">Needs Extra Practice</p>
-                <p className="text-2xl font-black text-rose-700 mt-1">
-                  {summary.difficult_count}
-                </p>
-                <p className="text-[11px] text-slate-400 mt-1">Flagged letters / conjuncts</p>
-              </div>
-            </section>
-
-            {/* Newly Learned Items & Difficult Units */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-                <h3 className="text-sm font-bold text-blue-950">
-                  What {selectedChild.full_name} Has Learned
-                </h3>
-                {learnedItems.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No completed exercises yet. Once your child finishes reading practice, newly learned letters and words will appear here.
-                  </p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {learnedItems.map((item) => (
-                      <span
-                        key={item.text}
-                        className="px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-sm font-bold flex items-center gap-2"
-                      >
-                        <span>{item.text}</span>
-                        <span className="text-[10px] uppercase font-bold text-emerald-700">
-                          {item.level}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-                <h3 className="text-sm font-bold text-rose-900">
-                  Letters / Conjuncts Needing Help
-                </h3>
-                {difficultUnits.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    No difficult letters flagged right now. Great job!
-                  </p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {difficultUnits.map((u) => (
-                      <span
-                        key={u.grapheme}
-                        className="px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-950 text-base font-bold flex items-center gap-2"
-                      >
-                        <span>{u.grapheme}</span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800">
-                          {u.error_count}×
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </section>
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+          <h3 className="text-sm font-black text-blue-950">
+            📈 Sentence Builder Accuracy Trend
+          </h3>
+          {sentenceSummaries.length > 0 ? (
+            <div className="h-56">
+              <canvas ref={lineCanvasRef} />
             </div>
+          ) : (
+            <div className="h-56 flex items-center justify-center text-xs font-semibold text-slate-400 border-2 border-dashed border-slate-200 rounded-xl">
+              Complete a Sentence Builder exam to see the trend chart.
+            </div>
+          )}
+        </div>
+      </div>
 
-            {/* Recent Activity Log */}
-            <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-3">
-              <h3 className="text-sm font-bold text-blue-950">Recent Activities</h3>
-              {attempts.length === 0 ? (
-                <p className="text-xs text-slate-500">
-                  No activity recorded yet for {selectedChild.full_name}.
-                </p>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-slate-500 uppercase text-[10px]">
-                        <th className="py-2 pr-3">Exercise</th>
-                        <th className="py-2 px-3">Type</th>
-                        <th className="py-2 px-3">Accuracy</th>
-                        <th className="py-2 px-3">Time</th>
-                        <th className="py-2 pl-3">Date</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {attempts.slice(0, 15).map((a, idx) => (
-                        <tr key={a.attempt_id || idx}>
-                          <td className="py-2.5 pr-3 font-bold text-slate-900 text-sm">
-                            {a.reading_exercises?.malayalam_text || `Exercise #${a.exercise_id}`}
-                          </td>
-                          <td className="py-2.5 px-3 capitalize text-slate-600">
-                            {a.reading_exercises?.level || "word"}
-                          </td>
-                          <td className="py-2.5 px-3 font-bold text-emerald-700">
-                            {a.accuracy_score ?? 100}%
-                          </td>
-                          <td className="py-2.5 px-3 text-slate-600">
-                            {formatDuration(a.time_taken_sec)}
-                          </td>
-                          <td className="py-2.5 pl-3 text-slate-500">
-                            {formatDate(a.attempted_at)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </>
-        )
-      )}
-    </div>
+      {/* Sentence Builder Exam Results Table */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+        <h3 className="text-sm font-black text-blue-950">📝 Sentence Builder Exam Results</h3>
+        {sentenceSummaries.length === 0 ? (
+          <p className="text-xs font-semibold text-slate-500">
+            No Sentence Builder exams completed yet.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-slate-500 uppercase text-[11px]">
+                  <th className="py-2 pr-3 font-bold">Set</th>
+                  <th className="py-2 px-3 font-bold">Score</th>
+                  <th className="py-2 px-3 font-bold">Accuracy</th>
+                  <th className="py-2 px-3 font-bold">Time</th>
+                  <th className="py-2 pl-3 font-bold">Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sentenceSummaries.slice(0, 10).map((s) => (
+                  <tr key={s.id} className="border-b border-slate-100 last:border-b-0 font-semibold">
+                    <td className="py-2.5 pr-3 text-slate-800">{s.set_title || s.set_id}</td>
+                    <td className="py-2.5 px-3 text-blue-900 font-black">
+                      {s.score}/{s.total_questions}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                          Number(s.accuracy_score) >= 80
+                            ? "bg-emerald-100 text-emerald-800"
+                            : Number(s.accuracy_score) >= 50
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-rose-100 text-rose-800"
+                        }`}
+                      >
+                        {Math.round(Number(s.accuracy_score) || 0)}%
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-600">{formatDuration(s.time_taken_sec)}</td>
+                    <td className="py-2.5 pl-3 text-slate-400">{formatDate(s.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Flagged Difficult Units & Recent Reading Attempts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+          <h3 className="text-sm font-black text-rose-900">⚠️ Flagged Difficult Letters / Units</h3>
+          {difficultUnits.length === 0 ? (
+            <p className="text-xs font-semibold text-slate-500">
+              No difficult units flagged yet.
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {difficultUnits.map((u) => (
+                <span
+                  key={u.id || u.grapheme}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-950 text-sm font-bold"
+                >
+                  {u.grapheme}
+                  <span className="text-[11px] px-1.5 py-0.5 rounded-md bg-rose-200/80 text-rose-900">
+                    {u.error_count || 1}×
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+          <h3 className="text-sm font-black text-blue-950">🕒 Recent Reading Activity</h3>
+          {attempts.length === 0 ? (
+            <p className="text-xs font-semibold text-slate-500">
+              No reading attempts recorded yet.
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+              {attempts.slice(0, 12).map((a) => {
+                const ex = a.reading_exercises || {};
+                return (
+                  <div
+                    key={a.attempt_id || `${a.exercise_id}-${a.attempted_at}`}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold"
+                  >
+                    <span className="text-slate-800 truncate max-w-[55%]">
+                      {ex.malayalam_text || `Exercise #${a.exercise_id}`}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold">
+                        {a.accuracy_score ?? 100}%
+                      </span>
+                      <span className="text-slate-500">{formatDuration(a.time_taken_sec)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
   );
 }

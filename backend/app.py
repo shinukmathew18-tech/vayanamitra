@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import io
 import os
+import random
 import re
 import tempfile
 import unicodedata
@@ -25,12 +26,94 @@ SYLLABLE_PALETTE = [
     {"bg": "#EDE9FE", "textColor": "#4C1D95", "border": "#C4B5FD"},
 ]
 
-VOWEL_SIGNS = set("\u0d3e\u0d3f\u0d40\u0d41\u0d42\u0d43\u0d46\u0d47\u0d48\u0d4a\u0d4b\u0d4c\u0d4d\u0d57\u0d02\u0d03")
+VOWEL_SIGNS = set(
+    "\u0d3e\u0d3f\u0d40\u0d41\u0d42\u0d43\u0d46\u0d47\u0d48\u0d4a\u0d4b\u0d4c\u0d4d\u0d57\u0d02\u0d03"
+)
 VIRAMA = "\u0d4d"
 ZWJ = "\u200d"
 ZWNJ = "\u200c"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+FALLBACK_EXERCISES = [
+    {"exercise_id": None, "malayalam_text": "അമ്മ", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "ആന", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "ഇല", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "പുസ്തകം", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "വിദ്യാലയം", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "മഴവില്ല്", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "പൂമ്പാറ്റ", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "സന്തോഷം", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "നക്ഷത്രം", "level": "word"},
+    {"exercise_id": None, "malayalam_text": "കേരളം", "level": "word"},
+]
+
+ORTHOGRAPHY_BANK = [
+    {
+        "id": "ortho-1",
+        "word": "നക്ഷത്രം",
+        "prompt": "ന__ത്രം",
+        "missing": "ക്ഷ",
+        "options": ["ക്ഷ", "ശ", "ഷ", "സ"],
+        "hint": "രാത്രി ആകാശത്ത് തിളങ്ങുന്നത്",
+    },
+    {
+        "id": "ortho-2",
+        "word": "മഴവില്ല്",
+        "prompt": "മ__വില്ല്",
+        "missing": "ഴ",
+        "options": ["ഴ", "ള", "ല", "ര"],
+        "hint": "മഴയ്ക്ക് ശേഷം മാനത്ത് കാണുന്നത്",
+    },
+    {
+        "id": "ortho-3",
+        "word": "കേരളം",
+        "prompt": "കേ__ളം",
+        "missing": "ര",
+        "options": ["ര", "റ", "ല", "ള"],
+        "hint": "നമ്മുടെ സ്വന്തം സംസ്ഥാനം",
+    },
+    {
+        "id": "ortho-4",
+        "word": "പുസ്തകം",
+        "prompt": "പു__കം",
+        "missing": "സ്ത",
+        "options": ["സ്ത", "സ്ഥ", "ശ", "ഷ"],
+        "hint": "നമ്മൾ വായിക്കാൻ ഉപയോഗിക്കുന്നത്",
+    },
+    {
+        "id": "ortho-5",
+        "word": "പൂമ്പാറ്റ",
+        "prompt": "പൂമ്പാ__",
+        "missing": "റ്റ",
+        "options": ["റ്റ", "ട്ട", "ത്ത", "ന്ത"],
+        "hint": "പൂക്കളിൽ നിന്ന് തേൻ കുടിക്കുന്നത്",
+    },
+    {
+        "id": "ortho-6",
+        "word": "വിദ്യാലയം",
+        "prompt": "വി__ലയം",
+        "missing": "ദ്യാ",
+        "options": ["ദ്യാ", "ധ്യ", "ദാ", "യാ"],
+        "hint": "കുട്ടികൾ പഠിക്കാൻ പോകുന്ന സ്ഥലം",
+    },
+    {
+        "id": "ortho-7",
+        "word": "തണുപ്പ്",
+        "prompt": "ത__പ്പ്",
+        "missing": "ണു",
+        "options": ["ണു", "നു", "ളു", "ഴു"],
+        "hint": "മഞ്ഞുകാലത്ത് തോന്നുന്നത്",
+    },
+    {
+        "id": "ortho-8",
+        "word": "സന്തോഷം",
+        "prompt": "സ__ഷം",
+        "missing": "ന്തോ",
+        "options": ["ന്തോ", "ണ്ടോ", "ന്നോ", "നോ"],
+        "hint": "ചിരിക്കുമ്പോൾ നമുക്ക് ഉണ്ടാകുന്നത്",
+    },
+]
 
 AI_TUTOR_SYSTEM_INSTRUCTION = """
 You are Vayanamitra (വായനാമിത്രം), a warm, patient, and encouraging Malayalam AI teacher designed specifically for young children with dyslexia.
@@ -101,6 +184,72 @@ def health():
         "service": "vayanamitra-backend",
         "gemini_model": os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
     })
+
+
+# ---------------------------------------------------------------------------
+# Quiz & Orthography Generators (Fixes 404 endpoints)
+# ---------------------------------------------------------------------------
+@app.route("/api/quiz/generate", methods=["GET"])
+def generate_quiz():
+    level = (request.args.get("level") or "all").strip().lower()
+    exercises = []
+
+    try:
+        sb = get_supabase()
+        query = sb.table("reading_exercises").select("*").order("exercise_id")
+        if level != "all":
+            query = query.eq("level", level)
+        exercises = query.execute().data or []
+    except Exception:
+        exercises = []
+
+    pool = [
+        ex for ex in exercises
+        if (ex.get("malayalam_text") or "").strip()
+    ]
+    if len(pool) < 4:
+        pool = FALLBACK_EXERCISES
+
+    target = random.choice(pool)
+    target_text = normalize_ml(target.get("malayalam_text") or "")
+
+    distractors = [
+        normalize_ml(ex.get("malayalam_text") or "")
+        for ex in pool
+        if normalize_ml(ex.get("malayalam_text") or "") != target_text
+    ]
+    # Ensure unique distractors
+    unique_distractors = list(dict.fromkeys(distractors))
+    random.shuffle(unique_distractors)
+
+    options = [target_text] + unique_distractors[:3]
+    random.shuffle(options)
+
+    return jsonify({
+        "exercise_id": target.get("exercise_id"),
+        "level": target.get("level") or "word",
+        "correct_answer": target_text,
+        "question_text": target_text,
+        "options": options,
+        "syllables": split_malayalam_syllables(target_text),
+    }), 200
+
+
+@app.route("/api/orthography/generate", methods=["GET"])
+def generate_orthography():
+    item = random.choice(ORTHOGRAPHY_BANK)
+    options = list(item["options"])
+    random.shuffle(options)
+
+    return jsonify({
+        "id": item["id"],
+        "word": item["word"],
+        "prompt": item["prompt"],
+        "missing": item["missing"],
+        "correct_answer": item["missing"],
+        "options": options,
+        "hint": item["hint"],
+    }), 200
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +527,7 @@ def text_to_speech():
 
 
 # ---------------------------------------------------------------------------
-# Reading Exercises, Attempts, Difficult Units, Links, Dashboard, PDF
+# Reading Exercises, Attempts, Difficult Units, Links
 # ---------------------------------------------------------------------------
 @app.route("/api/exercises", methods=["GET"])
 def list_exercises():
@@ -635,6 +784,9 @@ def remove_link():
     return jsonify({"deleted": True, "link_id": link_id}), 200
 
 
+# ---------------------------------------------------------------------------
+# Dashboard Analytics & PDF Report (Includes Sentence Builder Exam Results)
+# ---------------------------------------------------------------------------
 @app.route("/api/dashboard", methods=["GET"])
 def get_dashboard():
     user_id = (request.args.get("user_id") or "").strip()
@@ -661,11 +813,40 @@ def get_dashboard():
         or []
     )
 
+    sentence_summaries = []
+    try:
+        sb_rows = (
+            sb.table("sentence_builder_results")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("record_type", "summary")
+            .order("created_at", desc=True)
+            .limit(50)
+            .execute()
+            .data
+            or []
+        )
+        sentence_summaries = sb_rows
+    except Exception:
+        sentence_summaries = []
+
     completed = [a for a in attempts if a.get("status") == "completed"]
-    total_time_sec = sum(int(a.get("time_taken_sec") or 0) for a in attempts)
+    total_time_sec = sum(int(a.get("time_taken_sec") or 0) for a in attempts) + sum(
+        int(s.get("time_taken_sec") or 0) for s in sentence_summaries
+    )
     avg_accuracy = (
         round(sum(float(a.get("accuracy_score") or 0) for a in completed) / len(completed), 1)
         if completed
+        else 0
+    )
+
+    sb_avg_accuracy = (
+        round(
+            sum(float(s.get("accuracy_score") or 0) for s in sentence_summaries)
+            / len(sentence_summaries),
+            1,
+        )
+        if sentence_summaries
         else 0
     )
 
@@ -675,17 +856,21 @@ def get_dashboard():
         lvl = (ex.get("level") or "word").lower()
         if lvl in level_breakdown:
             level_breakdown[lvl] += 1
+    level_breakdown["sentence"] += len(sentence_summaries)
 
     return jsonify({
         "summary": {
-            "completed_count": len(completed),
+            "completed_count": len(completed) + len(sentence_summaries),
             "avg_accuracy": avg_accuracy,
             "total_time_sec": total_time_sec,
             "difficult_count": len(difficult_units),
+            "sentence_exams_taken": len(sentence_summaries),
+            "sentence_avg_accuracy": sb_avg_accuracy,
         },
         "level_breakdown": level_breakdown,
         "attempts": attempts,
         "difficult_units": difficult_units,
+        "sentence_summaries": sentence_summaries[:20],
     }), 200
 
 
@@ -721,8 +906,26 @@ def download_pdf_report():
         or []
     )
 
+    sentence_summaries = []
+    try:
+        sentence_summaries = (
+            sb.table("sentence_builder_results")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("record_type", "summary")
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+            .data
+            or []
+        )
+    except Exception:
+        sentence_summaries = []
+
     completed = [a for a in attempts if a.get("status") == "completed"]
-    total_sec = sum(int(a.get("time_taken_sec") or 0) for a in attempts)
+    total_sec = sum(int(a.get("time_taken_sec") or 0) for a in attempts) + sum(
+        int(s.get("time_taken_sec") or 0) for s in sentence_summaries
+    )
     avg_acc = (
         round(sum(float(a.get("accuracy_score") or 0) for a in completed) / len(completed), 1)
         if completed
@@ -738,15 +941,39 @@ def download_pdf_report():
 
     c.setFont("Helvetica", 12)
     c.drawString(50, height - 95, f"Student: {student_name}")
-    c.drawString(50, height - 115, f"Completed Activities: {len(completed)}")
-    c.drawString(50, height - 135, f"Average Accuracy: {avg_acc}%")
-    c.drawString(50, height - 155, f"Total Time Spent: {total_sec // 60} min {total_sec % 60} sec")
-    c.drawString(50, height - 175, f"Flagged Difficult Units: {len(difficult_units)}")
+    c.drawString(50, height - 115, f"Completed Reading Activities: {len(completed)}")
+    c.drawString(50, height - 135, f"Sentence Builder Exams Taken: {len(sentence_summaries)}")
+    c.drawString(50, height - 155, f"Average Reading Accuracy: {avg_acc}%")
+    c.drawString(50, height - 175, f"Total Time Spent: {total_sec // 60} min {total_sec % 60} sec")
+    c.drawString(50, height - 195, f"Flagged Difficult Units: {len(difficult_units)}")
 
-    c.setFont("Helvetica-Bold", 12)
-    c.drawString(50, height - 210, "Recent Activity Summary")
-    c.setFont("Helvetica", 10)
     y = height - 230
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Sentence Builder Exam Results")
+    y -= 20
+    c.setFont("Helvetica", 10)
+    if sentence_summaries:
+        for s in sentence_summaries[:10]:
+            sid = s.get("set_id") or "set"
+            sc = s.get("score", 0)
+            tot = s.get("total_questions", 10)
+            acc = s.get("accuracy_score", 0)
+            t_sec = s.get("time_taken_sec", 0)
+            c.drawString(50, y, f"- {sid.upper()} | Score: {sc}/{tot} ({acc}%) | Time: {t_sec}s")
+            y -= 16
+            if y < 60:
+                c.showPage()
+                c.setFont("Helvetica", 10)
+                y = height - 60
+    else:
+        c.drawString(50, y, "- No sentence builder exams completed yet.")
+        y -= 16
+
+    y -= 14
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Recent Reading Activity Summary")
+    y -= 20
+    c.setFont("Helvetica", 10)
     for a in attempts[:20]:
         ex = a.get("reading_exercises") or {}
         lvl = ex.get("level") or "word"
