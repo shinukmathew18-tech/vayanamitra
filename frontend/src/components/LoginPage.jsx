@@ -206,16 +206,26 @@ export default function LoginPage({ onLoginSuccess }) {
     }, 2800);
   };
 
-  const syncProfileToBackend = async (userObj) => {
-    try {
-      await fetch(`${API_BASE}/profile`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(userObj),
-      });
-    } catch {
-      // Handled gracefully
+  // Read the authoritative profile from Flask (uses service_role, bypasses RLS)
+  const fetchProfileFromBackend = async (userId) => {
+    const res = await fetch(`${API_BASE}/profile?user_id=${encodeURIComponent(userId)}`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.profile || null;
+  };
+
+  // Used ONLY during signup to create a brand-new profile row
+  const createProfileInBackend = async (userObj) => {
+    const res = await fetch(`${API_BASE}/profile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(userObj),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Could not create user profile.");
     }
+    return data.profile || userObj;
   };
 
   const handleSubmit = async (e) => {
@@ -249,56 +259,58 @@ export default function LoginPage({ onLoginSuccess }) {
               role,
               grade_level: role === "student" ? gradeLevel : "N/A",
             };
-            await supabase.from("users").upsert(newProfile);
-            await syncProfileToBackend(newProfile);
+            const savedProfile = await createProfileInBackend(newProfile);
 
             if (data.session) {
-              onLoginSuccess({ user: data.user, profile: newProfile });
+              onLoginSuccess({ user: data.user, profile: savedProfile });
               return;
             }
           }
           setInfo("അക്കൗണ്ട് തയ്യാറായി! ഇനി സൈൻ ഇൻ ചെയ്യാം.");
           setMode("login");
         } else {
+          // SIGN IN: authenticate first, then READ the real profile from Flask
+          // NEVER overwrite role or fallback to 'student' on login
           const { data, error: signInError } = await supabase.auth.signInWithPassword({
             email: cleanEmail,
             password,
           });
           if (signInError) throw signInError;
 
-          const { data: prof } = await supabase
-            .from("users")
-            .select("*")
-            .eq("user_id", data.user.id)
-            .single();
+          const existingProfile = await fetchProfileFromBackend(data.user.id);
+          if (!existingProfile) {
+            throw new Error(
+              "No profile found in public.users for this account. Please contact admin or create the row in Supabase."
+            );
+          }
 
-          const resolvedProfile = prof || {
-            user_id: data.user.id,
-            full_name: cleanEmail.split("@")[0],
-            email: cleanEmail,
-            role: "student",
-            grade_level: "Class 4",
-          };
-          await syncProfileToBackend(resolvedProfile);
-          onLoginSuccess({ user: data.user, profile: resolvedProfile });
+          onLoginSuccess({ user: data.user, profile: existingProfile });
         }
       } else {
         const deterministicId = `local-${btoa(cleanEmail).replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)}`;
-        const localProfile = {
-          user_id: deterministicId,
-          full_name:
-            mode === "signup" && fullName.trim()
-              ? fullName.trim()
-              : cleanEmail.split("@")[0],
-          email: cleanEmail,
-          role,
-          grade_level: role === "student" ? gradeLevel : "N/A",
-        };
-        await syncProfileToBackend(localProfile);
-        onLoginSuccess({
-          user: { id: deterministicId, email: cleanEmail },
-          profile: localProfile,
-        });
+        if (mode === "signup") {
+          const localProfile = {
+            user_id: deterministicId,
+            full_name: fullName.trim() || cleanEmail.split("@")[0],
+            email: cleanEmail,
+            role,
+            grade_level: role === "student" ? gradeLevel : "N/A",
+          };
+          const saved = await createProfileInBackend(localProfile);
+          onLoginSuccess({
+            user: { id: deterministicId, email: cleanEmail },
+            profile: saved,
+          });
+        } else {
+          const existingProfile = await fetchProfileFromBackend(deterministicId);
+          if (!existingProfile) {
+            throw new Error("Account not found. Please create a new account first.");
+          }
+          onLoginSuccess({
+            user: { id: deterministicId, email: cleanEmail },
+            profile: existingProfile,
+          });
+        }
       }
     } catch (err) {
       setError(err.message || "ഇമെയിലും പാസ്‌വേഡും വീണ്ടും പരിശോധിക്കൂ.");

@@ -1,320 +1,348 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { playMalayalamAudio } from "../lib/audioPlayer";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:5000/api";
 
-export default function SyllableQuiz({ userId, onProgressSaved }) {
-  const [puzzles, setPuzzles] = useState([]);
-  const [currentIdx, setCurrentIdx] = useState(0);
-  const [selectedTiles, setSelectedTiles] = useState([]);
-  const [feedback, setFeedback] = useState(null);
-  const [showHint, setShowHint] = useState(false);
-  const [score, setScore] = useState({ correct: 0, total: 0 });
-  const [startTime, setStartTime] = useState(Date.now());
-  const [audioPlaying, setAudioPlaying] = useState(false);
-  const audioRef = useRef(null);
+const FALLBACK_WORDS = [
+  { exercise_id: null, malayalam_text: "വിദ്യാലയം", level: "word" },
+  { exercise_id: null, malayalam_text: "പുസ്തകം", level: "word" },
+  { exercise_id: null, malayalam_text: "മഴവില്ല്", level: "word" },
+  { exercise_id: null, malayalam_text: "പൂമ്പാറ്റ", level: "word" },
+  { exercise_id: null, malayalam_text: "സന്തോഷം", level: "word" },
+  { exercise_id: null, malayalam_text: "നക്ഷത്രം", level: "word" },
+  { exercise_id: null, malayalam_text: "കേരളം", level: "word" },
+  { exercise_id: null, malayalam_text: "വിദ്യാർത്ഥി", level: "word" },
+];
 
-  const loadPuzzles = async () => {
+const VOWEL_SIGNS = new Set([
+  "\u0d3e", "\u0d3f", "\u0d40", "\u0d41", "\u0d42", "\u0d43",
+  "\u0d46", "\u0d47", "\u0d48", "\u0d4a", "\u0d4b", "\u0d4c",
+  "\u0d4d", "\u0d57", "\u0d02", "\u0d03",
+]);
+
+function localSplitSyllables(word) {
+  const result = [];
+  let i = 0;
+  while (i < word.length) {
+    let cluster = word[i];
+    i += 1;
+    while (i < word.length) {
+      const nxt = word[i];
+      if (VOWEL_SIGNS.has(nxt) || nxt === "\u200d" || nxt === "\u200c") {
+        cluster += nxt;
+        i += 1;
+        if (nxt === "\u0d4d" && i < word.length && !VOWEL_SIGNS.has(word[i])) {
+          cluster += word[i];
+          i += 1;
+        }
+      } else {
+        break;
+      }
+    }
+    result.push(cluster);
+  }
+  return result;
+}
+
+function shuffle(items) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export default function SyllableQuiz({ userId, onProgressSaved }) {
+  const [words, setWords] = useState([]);
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [syllables, setSyllables] = useState([]);
+  const [shuffledPool, setShuffledPool] = useState([]);
+  const [picked, setPicked] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState(null); // { type: "ok" | "wrong", text }
+  const [score, setScore] = useState(0);
+  const [answeredCount, setAnsweredCount] = useState(0);
+  const [questionStart, setQuestionStart] = useState(Date.now());
+
+  const loadDrillWords = async () => {
+    setLoading(true);
+    setError("");
     try {
-      const res = await fetch(`${API_BASE}/quiz/generate?level=all`);
+      const res = await fetch(`${API_BASE}/exercises?level=word`);
+      if (!res.ok) throw new Error("Server error");
       const data = await res.json();
-      setPuzzles(data.puzzles || []);
-      setCurrentIdx(0);
-      setSelectedTiles([]);
-      setFeedback(null);
-      setShowHint(false);
-      setStartTime(Date.now());
+      const fetched = (data.exercises || []).filter(
+        (ex) => ex.malayalam_text && ex.malayalam_text.trim().length > 1
+      );
+      setWords(fetched.length > 0 ? fetched : FALLBACK_WORDS);
     } catch {
-      setFeedback({ type: "error", text: "Unable to load syllable puzzles from Flask." });
+      // ബാക്കെൻഡ് താൽക്കാലികമായി കിട്ടാതെ വന്നാൽ ലോഡിംഗിൽ കുടുങ്ങാതിരിക്കാൻ fallback വാക്കുകൾ ഉപയോഗിക്കുന്നു
+      setWords(FALLBACK_WORDS);
+      setError("സെർവറിൽ നിന്ന് വാക്കുകൾ ലോഡ് ചെയ്യാൻ കഴിഞ്ഞില്ല; ഡിഫോൾട്ട് വാക്കുകൾ ഉപയോഗിക്കുന്നു.");
+    } finally {
+      setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadPuzzles();
+    loadDrillWords();
   }, []);
 
-  const currentPuzzle = puzzles[currentIdx];
+  const currentWord = words[currentIdx] || null;
 
-  const speakText = async (spokenText, slow = false) => {
-    if (!spokenText) return;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
-    setAudioPlaying(true);
+  useEffect(() => {
+    let cancelled = false;
+
+    const prepareQuestion = async () => {
+      if (!currentWord?.malayalam_text) return;
+
+      const text = currentWord.malayalam_text.trim();
+      let sylList = [];
+
+      try {
+        const res = await fetch(`${API_BASE}/segment`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          sylList = (data.words || []).flatMap((w) =>
+            (w.syllables || []).map((s) => s.text)
+          );
+        }
+      } catch {
+        // Fallback below
+      }
+
+      if (sylList.length === 0) {
+        sylList = localSplitSyllables(text);
+      }
+
+      if (!cancelled) {
+        const items = sylList.map((t, i) => ({ id: `${i}-${t}`, text: t }));
+        let mixed = shuffle(items);
+        if (mixed.length > 1 && mixed.every((m, idx) => m.text === items[idx].text)) {
+          mixed = [...mixed.slice(1), mixed[0]];
+        }
+        setSyllables(items);
+        setShuffledPool(mixed);
+        setPicked([]);
+        setFeedback(null);
+        setQuestionStart(Date.now());
+      }
+    };
+
+    prepareQuestion();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentWord]);
+
+  const speak = async (text, slow = true) => {
+    if (!text?.trim()) return;
     try {
-      const res = await fetch(`${API_BASE}/tts`, {
+      await playMalayalamAudio(text, slow);
+    } catch {
+      // Ignore audio errors
+    }
+  };
+
+  const handlePick = (item) => {
+    if (feedback) return;
+    setPicked((prev) => [...prev, item]);
+    setShuffledPool((prev) => prev.filter((p) => p.id !== item.id));
+    speak(item.text, true);
+  };
+
+  const handleUnpick = (item) => {
+    if (feedback) return;
+    setPicked((prev) => prev.filter((p) => p.id !== item.id));
+    setShuffledPool((prev) => [...prev, item]);
+  };
+
+  const saveAttempt = async (isCorrect) => {
+    if (!userId || !currentWord?.exercise_id) return;
+    try {
+      await fetch(`${API_BASE}/attempts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: spokenText, slow }),
+        body: JSON.stringify({
+          user_id: userId,
+          exercise_id: currentWord.exercise_id,
+          accuracy_score: isCorrect ? 100 : 0,
+          time_taken_sec: Math.max(1, Math.round((Date.now() - questionStart) / 1000)),
+          status: isCorrect ? "completed" : "retry",
+        }),
       });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audioRef.current = audio;
-      audio.onended = () => {
-        URL.revokeObjectURL(url);
-        setAudioPlaying(false);
-      };
-      await audio.play();
+      if (onProgressSaved) onProgressSaved();
     } catch {
-      setAudioPlaying(false);
+      // Non-blocking save
     }
   };
 
-  const handleSelectTile = (tile) => {
-    if (feedback?.type === "success") return;
-    if (selectedTiles.some((t) => t.tile_id === tile.tile_id)) return;
-    setSelectedTiles([...selectedTiles, tile]);
-    speakText(tile.text, false);
-  };
+  const handleCheck = async () => {
+    if (!currentWord || picked.length !== syllables.length || feedback) return;
 
-  const handleRemoveSelected = (tileId) => {
-    if (feedback?.type === "success") return;
-    setSelectedTiles(selectedTiles.filter((t) => t.tile_id !== tileId));
-    setFeedback(null);
-  };
-
-  const handleCheckAnswer = async () => {
-    if (!currentPuzzle || selectedTiles.length === 0) return;
-
-    const chosen = selectedTiles.map((t) => t.text);
-    const expected = currentPuzzle.expected_syllables;
-    const isCorrect =
-      chosen.length === expected.length &&
-      chosen.every((val, index) => val === expected[index]);
-
-    const timeTakenSec = Math.max(1, Math.round((Date.now() - startTime) / 1000));
-    setScore((prev) => ({
-      correct: prev.correct + (isCorrect ? 1 : 0),
-      total: prev.total + 1,
-    }));
-
-    if (isCorrect) {
+    const isMatch = picked.every((p, idx) => p.text === syllables[idx].text);
+    setAnsweredCount((c) => c + 1);
+    if (isMatch) {
+      setScore((s) => s + 1);
       setFeedback({
-        type: "success",
-        text: `Great job! "${currentPuzzle.target_word}" built accurately in ${timeTakenSec}s.`,
+        type: "ok",
+        text: `മിടുക്കൻ! ശരിയായ വാക്ക്: “${currentWord.malayalam_text}”`,
       });
-      speakText(currentPuzzle.target_word, false);
-
-      if (userId && currentPuzzle.exercise_id) {
-        await fetch(`${API_BASE}/attempts`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            user_id: userId,
-            exercise_id: currentPuzzle.exercise_id,
-            accuracy_score: showHint ? 85 : 100,
-            time_taken_sec: timeTakenSec,
-            status: "completed",
-          }),
-        });
-        onProgressSaved?.();
-      }
+      speak(currentWord.malayalam_text, false);
     } else {
-      const missedSyllable =
-        expected.find((syl, idx) => chosen[idx] !== syl) || expected[0];
-
       setFeedback({
-        type: "error",
-        text: `Not quite right. Listen slowly and check the syllable order (${expected.length} syllables).`,
+        type: "wrong",
+        text: `ശരിയായ വാക്ക്: “${currentWord.malayalam_text}”`,
       });
-
-      if (userId && missedSyllable) {
-        await fetch(`${API_BASE}/difficult-units`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user_id: userId, grapheme: missedSyllable }),
-        });
-        onProgressSaved?.();
-      }
+      speak(currentWord.malayalam_text, true);
     }
+    await saveAttempt(isMatch);
   };
 
-  const handleNextPuzzle = () => {
-    if (puzzles.length === 0) return;
-    setCurrentIdx((currentIdx + 1) % puzzles.length);
-    setSelectedTiles([]);
-    setFeedback(null);
-    setShowHint(false);
-    setStartTime(Date.now());
+  const handleNext = () => {
+    if (words.length === 0) return;
+    setCurrentIdx((idx) => (idx + 1) % words.length);
   };
 
-  if (!currentPuzzle) {
+  if (loading) {
     return (
-      <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+      <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center text-sm font-bold text-slate-600">
         Loading interactive syllable drill...
       </div>
     );
   }
 
-  return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-6">
-      {/* Header & Score Pill */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-bold text-blue-950">
-            Audio-to-Syllable Builder (Sound-Match Drill)
-          </h2>
-          <p className="text-xs text-slate-500">
-            Listen to the Malayalam word, then tap the syllable blocks in the right order.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 text-xs font-semibold">
-          <span className="bg-indigo-50 text-indigo-900 border border-indigo-200 px-3 py-1.5 rounded-full">
-            Puzzle {currentIdx + 1} of {puzzles.length}
-          </span>
-          <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-3 py-1.5 rounded-full">
-            Score: {score.correct}/{score.total}
-          </span>
-        </div>
-      </div>
-
-      {/* Audio Prompt Controls */}
-      <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => speakText(currentPuzzle.target_word, false)}
-            disabled={audioPlaying}
-            className="bg-blue-900 hover:bg-blue-950 text-white text-xs font-semibold px-4 py-2.5 rounded-xl transition"
-          >
-            {audioPlaying ? "Playing..." : "🔊 Play Target Word"}
-          </button>
-          <button
-            type="button"
-            onClick={() => speakText(currentPuzzle.target_word, true)}
-            disabled={audioPlaying}
-            className="bg-white hover:bg-amber-100 text-amber-950 border border-amber-300 text-xs font-semibold px-4 py-2.5 rounded-xl transition"
-          >
-            🐢 Slow Pronunciation
-          </button>
-        </div>
-
+  if (!currentWord) {
+    return (
+      <div className="bg-white rounded-3xl border border-slate-200 p-10 text-center space-y-3">
+        <p className="text-sm font-bold text-slate-700">വാക്കുകൾ കണ്ടെത്താനായില്ല.</p>
         <button
           type="button"
-          onClick={() => setShowHint(!showHint)}
-          className="text-xs font-semibold text-slate-600 hover:text-blue-900 underline"
+          onClick={loadDrillWords}
+          className="px-4 py-2 rounded-xl bg-blue-900 text-white text-xs font-bold"
         >
-          {showHint ? `Word: ${currentPuzzle.target_word}` : "Show Visual Word Hint"}
+          വീണ്ടും ശ്രമിക്കുക
         </button>
       </div>
+    );
+  }
 
-      {/* Answer Construction Tray */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-bold uppercase text-slate-500">
-            Your Built Word ({selectedTiles.length} / {currentPuzzle.expected_syllables.length} syllables)
+  return (
+    <section className="bg-[#FDF6E3] rounded-3xl border-2 border-slate-200 p-6 space-y-5 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-black text-blue-950">
+            അക്ഷരങ്ങൾ ചേർത്തു വായിക്കാം (Syllable Game)
+          </h2>
+          <p className="text-xs font-semibold text-slate-600">
+            വാക്ക് കേട്ട്, അക്ഷരക്കൂട്ടങ്ങൾ ശരിയായ ക്രമത്തിൽ തൊട്ടു ചേർക്കുക.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 text-xs font-black">
+          <span className="px-3 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-950">
+            ⭐ {score} / {answeredCount}
           </span>
-          {selectedTiles.length > 0 && (
+          <button
+            type="button"
+            onClick={() => speak(currentWord.malayalam_text, true)}
+            className="px-3.5 py-1.5 rounded-xl bg-blue-900 hover:bg-blue-950 text-white"
+          >
+            🔊 കേൾക്കാം
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+          ⚠️ {error}
+        </div>
+      )}
+
+      <div
+        className={`min-h-[92px] p-4 rounded-2xl border-2 border-dashed flex flex-wrap items-center justify-center gap-3 transition ${
+          feedback?.type === "ok"
+            ? "bg-emerald-50 border-emerald-500"
+            : feedback?.type === "wrong"
+            ? "bg-rose-50 border-rose-400"
+            : "bg-white/95 border-slate-300"
+        }`}
+      >
+        {picked.length === 0 ? (
+          <span className="text-sm font-semibold text-slate-400">
+            താഴെയുള്ള അക്ഷരങ്ങളിൽ തൊട്ട് ഇവിടെ വാക്ക് ഉണ്ടാക്കൂ...
+          </span>
+        ) : (
+          picked.map((item) => (
             <button
+              key={`picked-${item.id}`}
               type="button"
-              onClick={() => {
-                setSelectedTiles([]);
-                setFeedback(null);
-              }}
-              className="text-xs text-rose-700 font-semibold hover:underline"
+              disabled={Boolean(feedback)}
+              onClick={() => handleUnpick(item)}
+              className="px-5 py-2.5 rounded-2xl bg-blue-900 text-white text-3xl font-bold hover:bg-rose-700 transition disabled:opacity-90"
             >
-              Clear Tray
+              {item.text}
             </button>
-          )}
-        </div>
-
-        <div className="min-h-[84px] p-4 rounded-2xl bg-slate-50 border-2 border-dashed border-slate-300 flex flex-wrap items-center gap-3">
-          {selectedTiles.length === 0 ? (
-            <span className="text-xs text-slate-400">
-              Tap the coloured syllable tiles below to build the word here...
-            </span>
-          ) : (
-            selectedTiles.map((tile) => (
-              <button
-                key={tile.tile_id}
-                type="button"
-                onClick={() => handleRemoveSelected(tile.tile_id)}
-                style={{
-                  backgroundColor: tile.bg,
-                  color: tile.textColor,
-                  borderColor: tile.border,
-                }}
-                className="px-4 py-2 rounded-xl border-2 text-3xl font-bold shadow-sm hover:opacity-80 transition"
-                title="Click to remove"
-              >
-                {tile.text}
-              </button>
-            ))
-          )}
-        </div>
+          ))
+        )}
       </div>
 
-      {/* Shuffled Syllable Bank */}
-      <div className="space-y-2">
-        <span className="text-xs font-bold uppercase text-slate-500 block">
-          Syllable Tiles Bank
-        </span>
-        <div className="flex flex-wrap gap-3">
-          {currentPuzzle.tiles.map((tile) => {
-            const used = selectedTiles.some((t) => t.tile_id === tile.tile_id);
-            return (
-              <button
-                key={tile.tile_id}
-                type="button"
-                disabled={used}
-                onClick={() => handleSelectTile(tile)}
-                style={
-                  used
-                    ? undefined
-                    : {
-                        backgroundColor: tile.bg,
-                        color: tile.textColor,
-                        borderColor: tile.border,
-                      }
-                }
-                className={`px-4 py-2 rounded-xl border-2 text-3xl font-bold transition ${
-                  used
-                    ? "bg-slate-100 text-slate-300 border-slate-200 cursor-not-allowed"
-                    : "hover:scale-105 cursor-pointer shadow-sm"
-                }`}
-              >
-                {tile.text}
-              </button>
-            );
-          })}
-        </div>
+      <div className="flex flex-wrap items-center justify-center gap-3 py-2">
+        {shuffledPool.map((item) => (
+          <button
+            key={`pool-${item.id}`}
+            type="button"
+            disabled={Boolean(feedback)}
+            onClick={() => handlePick(item)}
+            className="px-5 py-3 rounded-2xl bg-white border-2 border-indigo-200 text-indigo-950 text-3xl font-bold hover:scale-105 hover:border-indigo-500 transition disabled:opacity-50"
+          >
+            {item.text}
+          </button>
+        ))}
       </div>
 
-      {/* Feedback Banner */}
       {feedback && (
         <div
-          className={`p-4 rounded-xl text-sm font-medium border ${
-            feedback.type === "success"
-              ? "bg-emerald-50 border-emerald-200 text-emerald-900"
-              : "bg-rose-50 border-rose-200 text-rose-800"
+          className={`p-3.5 rounded-2xl text-center text-sm font-black border ${
+            feedback.type === "ok"
+              ? "bg-emerald-100 border-emerald-300 text-emerald-950"
+              : "bg-rose-100 border-rose-300 text-rose-950"
           }`}
         >
+          {feedback.type === "ok" ? "✅ " : "❌ "}
           {feedback.text}
         </div>
       )}
 
-      {/* Action Buttons */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
-        <button
-          type="button"
-          onClick={handleCheckAnswer}
-          disabled={selectedTiles.length === 0}
-          className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-semibold transition"
-        >
-          Check Syllable Order
-        </button>
+      <div className="flex justify-between items-center pt-3 border-t border-slate-200/80">
+        <span className="text-xs font-bold text-slate-500">
+          വാക്ക് {currentIdx + 1} / {words.length}
+        </span>
 
-        <button
-          type="button"
-          onClick={handleNextPuzzle}
-          className="px-4 py-2.5 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-sm font-semibold transition"
-        >
-          Next Word &rarr;
-        </button>
+        {!feedback ? (
+          <button
+            type="button"
+            disabled={picked.length !== syllables.length}
+            onClick={handleCheck}
+            className="px-6 py-2.5 rounded-xl bg-blue-900 hover:bg-blue-950 disabled:opacity-40 text-white text-sm font-black"
+          >
+            പരിശോധിക്കാം ✓
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={handleNext}
+            className="px-6 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-black"
+          >
+            അടുത്ത വാക്ക് →
+          </button>
+        )}
       </div>
-    </div>
+    </section>
   );
 }

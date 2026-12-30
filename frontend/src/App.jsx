@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import AiTutor from "./components/AiTutor";
 import AksharamalaChart from "./components/AksharamalaChart";
 import ConnectionsPanel from "./components/ConnectionsPanel";
 import DailySession from "./components/DailySession";
 import DictationTrainer from "./components/DictationTrainer";
 import ExerciseManager from "./components/ExerciseManager";
 import FlashcardTrainer from "./components/FlashcardTrainer";
+import InteractiveReader from "./components/InteractiveReader";
 import LoginPage from "./components/LoginPage";
 import ParentDashboard from "./components/ParentDashboard";
 import ProgressDashboard from "./components/ProgressDashboard";
@@ -12,6 +14,7 @@ import RevisionTrainer from "./components/RevisionTrainer";
 import RhymeTrainer from "./components/RhymeTrainer";
 import SentenceBuilder from "./components/SentenceBuilder";
 import SentenceComprehension from "./components/SentenceComprehension";
+import SimilarLettersGame from "./components/SimilarLettersGame";
 import SpeechPractice from "./components/SpeechPractice";
 import StoryReader from "./components/StoryReader";
 import SyllableQuiz from "./components/SyllableQuiz";
@@ -42,9 +45,10 @@ function getStudentBadge(completedCount) {
 }
 
 export default function App() {
-  const [activeUser, setActiveUser] = useState(null); // { id, email }
+  const [activeUser, setActiveUser] = useState(null);
   const [profile, setProfile] = useState(null);
-  const [selectedStudent, setSelectedStudent] = useState(null); // used by teachers
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [selectedStudent, setSelectedStudent] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState("reader");
@@ -54,19 +58,15 @@ export default function App() {
   const [customText, setCustomText] = useState("വിദ്യാലയം");
   const [segmented, setSegmented] = useState(null);
 
-  // Per-user saved dyslexia visual comfort settings
   const [fontSize, setFontSize] = useState(38);
-  const [syllableGap, setSyllableGap] = useState(12);
+  const [syllableGap, setSyllableGap] = useState(14);
   const [paperTheme, setPaperTheme] = useState(PAPER_THEMES[1]);
   const [fontFamily, setFontFamily] = useState("Noto Sans Malayalam");
-  const [focusMode, setFocusMode] = useState(false);
-  const [revealedCount, setRevealedCount] = useState(1);
+  const [dyslexiaFocus, setDyslexiaFocus] = useState(false);
 
   const [difficultUnits, setDifficultUnits] = useState([]);
   const [completedCount, setCompletedCount] = useState(0);
   const [exerciseStartTime, setExerciseStartTime] = useState(Date.now());
-  const [audioLoading, setAudioLoading] = useState(false);
-  const [activeSyllable, setActiveSyllable] = useState("");
   const [error, setError] = useState("");
 
   const normalizedRole = (profile?.role || "").trim().toLowerCase();
@@ -74,9 +74,11 @@ export default function App() {
   const isParentAccount = normalizedRole === "parent";
   const badge = getStudentBadge(completedCount);
 
-  const loadUserWorkspace = async (userId, fallbackProfile = null) => {
-    if (!userId) return;
+  const loadUserWorkspace = async (userObj, fallbackProfile = null) => {
+    const userId = userObj?.id;
+    if (!userId) return null;
 
+    setProfileLoading(true);
     try {
       const [profRes, attRes, diffRes] = await Promise.all([
         fetch(`${API_BASE}/profile?user_id=${encodeURIComponent(userId)}`),
@@ -87,11 +89,16 @@ export default function App() {
       let resolvedProf = fallbackProfile;
       if (profRes.ok) {
         const profData = await profRes.json();
-        resolvedProf = profData.profile || fallbackProfile;
+        if (profData.profile) resolvedProf = profData.profile;
       }
 
       if (resolvedProf) {
         setProfile(resolvedProf);
+        localStorage.setItem(
+          LOCAL_SESSION_KEY,
+          JSON.stringify({ user: userObj, profile: resolvedProf })
+        );
+
         if (resolvedProf.font_size) setFontSize(Number(resolvedProf.font_size));
         if (resolvedProf.font_family) setFontFamily(resolvedProf.font_family);
         if (resolvedProf.paper_theme) {
@@ -113,72 +120,113 @@ export default function App() {
       } else {
         setDifficultUnits([]);
       }
+
+      return resolvedProf;
     } catch {
       if (fallbackProfile) {
         setProfile(fallbackProfile);
+        localStorage.setItem(
+          LOCAL_SESSION_KEY,
+          JSON.stringify({ user: userObj, profile: fallbackProfile })
+        );
       }
+      return fallbackProfile;
+    } finally {
+      setProfileLoading(false);
     }
   };
 
-  // Restore active user session on reload
   useEffect(() => {
-    const initSession = async () => {
-      if (supabase) {
-        const { data } = await supabase.auth.getSession();
-        if (data?.session?.user) {
-          const u = { id: data.session.user.id, email: data.session.user.email };
-          setActiveUser(u);
-          await loadUserWorkspace(u.id);
-          setAuthChecked(true);
-          return;
-        }
-      }
+    let cancelled = false;
 
-      const savedLocal = localStorage.getItem(LOCAL_SESSION_KEY);
-      if (savedLocal) {
-        try {
-          const parsed = JSON.parse(savedLocal);
-          if (parsed?.user?.id) {
-            setActiveUser(parsed.user);
-            setProfile(parsed.profile);
-            await loadUserWorkspace(parsed.user.id, parsed.profile);
+    const initSession = async () => {
+      try {
+        if (supabase) {
+          const { data } = await supabase.auth.getSession();
+          if (data?.session?.user) {
+            const u = { id: data.session.user.id, email: data.session.user.email };
+            if (!cancelled) {
+              setActiveUser(u);
+              setAuthChecked(true);
+            }
+            loadUserWorkspace(u);
+            return;
           }
-        } catch {
-          localStorage.removeItem(LOCAL_SESSION_KEY);
         }
+
+        const savedLocal = localStorage.getItem(LOCAL_SESSION_KEY);
+        if (savedLocal) {
+          try {
+            const parsed = JSON.parse(savedLocal);
+            if (parsed?.user?.id) {
+              if (!cancelled) {
+                setActiveUser(parsed.user);
+                setProfile(parsed.profile || null);
+                setAuthChecked(true);
+              }
+              loadUserWorkspace(parsed.user, parsed.profile || null);
+              return;
+            }
+          } catch {
+            localStorage.removeItem(LOCAL_SESSION_KEY);
+          }
+        }
+      } catch (err) {
+        console.error("Session init error:", err);
+      } finally {
+        if (!cancelled) setAuthChecked(true);
       }
-      setAuthChecked(true);
     };
 
     initSession();
 
-    if (!supabase) return;
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      if (newSession?.user) {
+    if (!supabase) return () => { cancelled = true; };
+    const { data: listener } = supabase.auth.onAuthStateChange((event, newSession) => {
+      if (event === "SIGNED_OUT") {
+        localStorage.removeItem(LOCAL_SESSION_KEY);
+        setActiveUser(null);
+        setProfile(null);
+        setSelectedStudent(null);
+        setCompletedCount(0);
+        setDifficultUnits([]);
+        setActiveTab("reader");
+        return;
+      }
+
+      if (event === "SIGNED_IN" && newSession?.user) {
         const u = { id: newSession.user.id, email: newSession.user.email };
         setActiveUser(u);
-        loadUserWorkspace(u.id);
+        setSelectedStudent(null);
+        setProfile(null);
+        setAuthChecked(true);
+        loadUserWorkspace(u);
       }
     });
-    return () => listener.subscription.unsubscribe();
+
+    return () => {
+      cancelled = true;
+      listener.subscription.unsubscribe();
+    };
   }, []);
 
-  const handleLoginSuccess = ({ user, profile: loggedProfile }) => {
-    setActiveUser(user);
-    setProfile(loggedProfile);
+  const handleLoginSuccess = async ({ user, profile: loggedProfile }) => {
+    localStorage.removeItem(LOCAL_SESSION_KEY);
     setSelectedStudent(null);
+    setCompletedCount(0);
+    setDifficultUnits([]);
     setActiveTab("reader");
-    localStorage.setItem(LOCAL_SESSION_KEY, JSON.stringify({ user, profile: loggedProfile }));
-    loadUserWorkspace(user.id, loggedProfile);
+
+    setActiveUser(user);
+    setAuthChecked(true);
+    await loadUserWorkspace(user, loggedProfile || null);
   };
 
   const handleSignOut = async () => {
-    if (supabase) {
-      await supabase.auth.signOut();
-    }
+    if (supabase) await supabase.auth.signOut();
     localStorage.removeItem(LOCAL_SESSION_KEY);
     setActiveUser(null);
     setProfile(null);
+    setProfileLoading(false);
     setSelectedStudent(null);
     setCompletedCount(0);
     setDifficultUnits([]);
@@ -186,7 +234,7 @@ export default function App() {
   };
 
   const saveVisualPreference = async (updates) => {
-    if (!activeUser?.id) return;
+    if (!activeUser?.id || isParentAccount) return;
     try {
       await fetch(`${API_BASE}/profile`, {
         method: "PATCH",
@@ -195,6 +243,18 @@ export default function App() {
       });
     } catch {
       // Ignore offline error
+    }
+  };
+
+  const toggleDyslexiaFocus = () => {
+    const next = !dyslexiaFocus;
+    setDyslexiaFocus(next);
+    if (next) {
+      setFontSize(42);
+      setSyllableGap(18);
+      setFontFamily("Manjari");
+      setPaperTheme(PAPER_THEMES[1]);
+      saveVisualPreference({ font_size: 42, font_family: "Manjari", paper_theme: "cream" });
     }
   };
 
@@ -210,7 +270,6 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Segmentation failed");
       setSegmented(data);
-      setRevealedCount(1);
       setExerciseStartTime(Date.now());
 
       const syllableTexts = data.words.flatMap((w) => w.syllables.map((s) => s.text));
@@ -236,23 +295,18 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activeUser && !isParentAccount) {
+    if (activeUser && profile && !isParentAccount) {
       fetchExercises();
     }
-  }, [level, activeUser, isParentAccount]);
+  }, [level, activeUser, profile, isParentAccount]);
 
   const playAudio = async (spokenText, slow = false) => {
     if (!spokenText?.trim()) return;
-    setAudioLoading(true);
-    setActiveSyllable(spokenText);
     setError("");
     try {
-      await playMalayalamAudio(spokenText, slow, () => setActiveSyllable(""));
+      await playMalayalamAudio(spokenText, slow);
     } catch (err) {
-      setActiveSyllable("");
       setError(err.message);
-    } finally {
-      setAudioLoading(false);
     }
   };
 
@@ -272,9 +326,7 @@ export default function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: activeUser.id, grapheme }),
     });
-    if (res.ok) {
-      loadUserWorkspace(activeUser.id);
-    }
+    if (res.ok) loadUserWorkspace(activeUser, profile);
   };
 
   const clearDifficultUnit = async (grapheme) => {
@@ -284,7 +336,7 @@ export default function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ user_id: activeUser.id, grapheme }),
     });
-    loadUserWorkspace(activeUser.id);
+    loadUserWorkspace(activeUser, profile);
   };
 
   const markFluentAndNext = async () => {
@@ -303,12 +355,11 @@ export default function App() {
           status: "completed",
         }),
       });
-      loadUserWorkspace(activeUser.id);
+      loadUserWorkspace(activeUser, profile);
     }
 
     if (exercises.length > 0) {
-      const nextIdx = (currentIndex + 1) % exercises.length;
-      handleSelectExercise(nextIdx);
+      handleSelectExercise((currentIndex + 1) % exercises.length);
     }
   };
 
@@ -326,21 +377,25 @@ export default function App() {
     );
   }
 
-  // Dedicated Login Page so every user enters their own isolated space
   if (!activeUser) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
-  // Dedicated Parent Progress Portal (no student reading workspace or games)
+  if (profileLoading && !profile) {
+    return (
+      <div className="min-h-screen bg-[#FDF6E3] flex items-center justify-center text-sm font-semibold text-blue-950">
+        Loading your workspace...
+      </div>
+    );
+  }
+
   if (isParentAccount) {
     return (
       <div className="min-h-screen bg-slate-50 text-slate-900">
         <nav className="bg-white border-b border-slate-200 px-6 py-4">
           <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h1 className="text-xl font-bold text-blue-950 tracking-tight">
-                VAYANAMITRA
-              </h1>
+              <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
               <p className="text-xs text-slate-500">
                 Parent Progress Portal • {profile?.full_name || activeUser.email}
               </p>
@@ -363,12 +418,6 @@ export default function App() {
     );
   }
 
-  const totalSyllables = segmented
-    ? segmented.words.reduce((acc, w) => acc + w.syllables.length, 0)
-    : 0;
-
-  let runningSyllableCounter = 0;
-
   const navBtnClass = (tabId) =>
     `px-3 py-1.5 rounded-lg transition ${
       activeTab === tabId
@@ -387,36 +436,54 @@ export default function App() {
       : displayName;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Top Navigation Bar */}
+    <div
+      className="min-h-screen text-slate-900 transition-colors"
+      style={{ backgroundColor: dyslexiaFocus ? "#FDF6E3" : "#F8FAFC" }}
+    >
       <nav className="bg-white border-b border-slate-200 px-6 py-4">
         <div className="max-w-6xl mx-auto space-y-3">
-          {/* Brand & Personal Space Account Row */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-xl font-bold text-blue-950 tracking-tight">VAYANAMITRA</h1>
-                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-950 border border-blue-200">
-                  {displayName}&apos;s Space
-                </span>
-                {isStudentAccount && (
-                  <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
-                    {badge.label}
-                  </span>
+                {!dyslexiaFocus && (
+                  <>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-950 border border-blue-200">
+                      {displayName}&apos;s Space
+                    </span>
+                    {isStudentAccount && (
+                      <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.style}`}>
+                        {badge.label}
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
-              <p className="text-xs text-slate-500">
-                Personal Malayalam Reading Workspace • {profile?.role || "student"}
-                {profile?.grade_level && profile.grade_level !== "N/A" && isStudentAccount
-                  ? ` (${profile.grade_level})`
-                  : ""}
-                {!isStudentAccount && selectedStudent
-                  ? ` • Viewing: ${selectedStudent.full_name}`
-                  : ""}
-              </p>
+              {!dyslexiaFocus && (
+                <p className="text-xs text-slate-500">
+                  Personal Malayalam Reading Workspace • {profile?.role || "student"}
+                  {profile?.grade_level && profile.grade_level !== "N/A" && isStudentAccount
+                    ? ` (${profile.grade_level})`
+                    : ""}
+                  {!isStudentAccount && selectedStudent
+                    ? ` • Viewing: ${selectedStudent.full_name}`
+                    : ""}
+                </p>
+              )}
             </div>
 
-            <div className="flex items-center gap-2.5 text-xs font-semibold">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={toggleDyslexiaFocus}
+                className={`px-3.5 py-1.5 rounded-lg border font-bold transition ${
+                  dyslexiaFocus
+                    ? "bg-amber-500 text-white border-amber-600 shadow-xs"
+                    : "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                }`}
+              >
+                {dyslexiaFocus ? "✨ Calm Focus: ON" : "✨ Calm Focus Mode"}
+              </button>
               <span className="text-slate-600 hidden sm:inline">{activeUser.email}</span>
               <button
                 onClick={handleSignOut}
@@ -427,7 +494,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Categorized Module Navigation */}
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold pt-2 border-t border-slate-100">
             <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
               <span className="px-2 text-[10px] font-bold uppercase text-slate-400">Read:</span>
@@ -453,6 +519,9 @@ export default function App() {
 
             <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
               <span className="px-2 text-[10px] font-bold uppercase text-slate-400">Practice:</span>
+              <button onClick={() => setActiveTab("similar")} className={navBtnClass("similar")}>
+                Similar Letters
+              </button>
               <button onClick={() => setActiveTab("quiz")} className={navBtnClass("quiz")}>
                 Syllable Game
               </button>
@@ -474,6 +543,12 @@ export default function App() {
             </div>
 
             <div className="flex flex-wrap items-center bg-slate-100 p-1 rounded-xl gap-1">
+              <button
+                onClick={() => setActiveTab("ai_tutor")}
+                className={`${navBtnClass("ai_tutor")} flex items-center gap-1`}
+              >
+                <span>🤖 AI Teacher</span>
+              </button>
               <button
                 onClick={() => setActiveTab("revision")}
                 className={`${navBtnClass("revision")} flex items-center gap-1.5`}
@@ -502,12 +577,24 @@ export default function App() {
       </nav>
 
       <main className="max-w-5xl mx-auto p-6 space-y-6">
-        {activeTab === "daily" ? (
+        {activeTab === "ai_tutor" ? (
+          <AiTutor
+            studentName={displayName}
+            fontFamily={fontFamily}
+            paperTheme={paperTheme}
+          />
+        ) : activeTab === "daily" ? (
           <DailySession
             userId={activeUser.id}
             difficultUnits={difficultUnits}
             onFlagDifficult={flagDifficult}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
+          />
+        ) : activeTab === "similar" ? (
+          <SimilarLettersGame
+            onFlagDifficult={flagDifficult}
+            fontFamily={fontFamily}
+            paperTheme={paperTheme}
           />
         ) : activeTab === "connections" ? (
           <ConnectionsPanel
@@ -547,18 +634,18 @@ export default function App() {
         ) : activeTab === "quiz" ? (
           <SyllableQuiz
             userId={activeUser.id}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "match" ? (
           <WordMatchGame
             userId={activeUser.id}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "sentence_builder" ? (
           <SentenceBuilder
             userId={activeUser.id}
             onPracticeInReader={handleOpenWordInReader}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "revision" ? (
           <RevisionTrainer
@@ -572,13 +659,13 @@ export default function App() {
           <SentenceComprehension
             userId={activeUser.id}
             onPracticeInReader={handleOpenWordInReader}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "rhymes" ? (
           <RhymeTrainer
             userId={activeUser.id}
             onPracticeInReader={handleOpenWordInReader}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "aksharamala" ? (
           <AksharamalaChart onFlagDifficult={flagDifficult} />
@@ -588,17 +675,16 @@ export default function App() {
           <SpeechPractice
             userId={activeUser.id}
             onFlagDifficult={flagDifficult}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : activeTab === "dictation" ? (
           <DictationTrainer
             userId={activeUser.id}
             onFlagDifficult={flagDifficult}
-            onProgressSaved={() => loadUserWorkspace(activeUser.id)}
+            onProgressSaved={() => loadUserWorkspace(activeUser, profile)}
           />
         ) : (
           <>
-            {/* Level Filter & Exercise Selector */}
             <section className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -618,14 +704,16 @@ export default function App() {
                   ))}
                 </div>
 
-                <div className="flex items-center gap-2 text-xs font-semibold">
-                  <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
-                    My Completed: {completedCount}
-                  </span>
-                  <span className="bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1 rounded-full">
-                    My Flagged: {difficultUnits.length}
-                  </span>
-                </div>
+                {!dyslexiaFocus && (
+                  <div className="flex items-center gap-2 text-xs font-semibold">
+                    <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
+                      My Completed: {completedCount}
+                    </span>
+                    <span className="bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1 rounded-full">
+                      My Flagged: {difficultUnits.length}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-col sm:flex-row gap-2">
@@ -644,83 +732,84 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Per-User Saved Dyslexia Visual Comfort Controls */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-slate-100">
-                <div>
-                  <label className="text-xs font-semibold text-slate-600">
-                    Font Size: {fontSize}px
-                  </label>
-                  <input
-                    type="range"
-                    min="26"
-                    max="56"
-                    value={fontSize}
-                    onChange={(e) => {
-                      const val = Number(e.target.value);
-                      setFontSize(val);
-                      saveVisualPreference({ font_size: val });
-                    }}
-                    className="w-full"
-                  />
-                </div>
+              {!dyslexiaFocus && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-3 border-t border-slate-100">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Font Size: {fontSize}px
+                    </label>
+                    <input
+                      type="range"
+                      min="26"
+                      max="56"
+                      value={fontSize}
+                      onChange={(e) => {
+                        const val = Number(e.target.value);
+                        setFontSize(val);
+                        saveVisualPreference({ font_size: val });
+                      }}
+                      className="w-full"
+                    />
+                  </div>
 
-                <div>
-                  <label className="text-xs font-semibold text-slate-600">
-                    Syllable Spacing: {syllableGap}px
-                  </label>
-                  <input
-                    type="range"
-                    min="4"
-                    max="28"
-                    value={syllableGap}
-                    onChange={(e) => setSyllableGap(Number(e.target.value))}
-                    className="w-full"
-                  />
-                </div>
+                  <div>
+                    <label className="text-xs font-semibold text-slate-600">
+                      Syllable Spacing: {syllableGap}px
+                    </label>
+                    <input
+                      type="range"
+                      min="4"
+                      max="28"
+                      value={syllableGap}
+                      onChange={(e) => setSyllableGap(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Typeface
-                  </label>
-                  <select
-                    value={fontFamily}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setFontFamily(val);
-                      saveVisualPreference({ font_family: val });
-                    }}
-                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700"
-                  >
-                    <option value="Noto Sans Malayalam">Noto Sans Malayalam</option>
-                    <option value="Manjari">Manjari (Rounded)</option>
-                  </select>
-                </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Typeface
+                    </label>
+                    <select
+                      value={fontFamily}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFontFamily(val);
+                        saveVisualPreference({ font_family: val });
+                      }}
+                      className="w-full rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700"
+                    >
+                      <option value="Noto Sans Malayalam">Noto Sans Malayalam</option>
+                      <option value="Manjari">Manjari (Rounded)</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    Paper Tint
-                  </label>
-                  <div className="flex gap-1.5">
-                    {PAPER_THEMES.map((theme) => (
-                      <button
-                        key={theme.id}
-                        type="button"
-                        onClick={() => {
-                          setPaperTheme(theme);
-                          saveVisualPreference({ paper_theme: theme.id });
-                        }}
-                        style={{ backgroundColor: theme.bg }}
-                        title={theme.label}
-                        className={`w-7 h-7 rounded-lg border ${
-                          paperTheme.id === theme.id
-                            ? "ring-2 ring-blue-800 border-blue-800"
-                            : "border-slate-300"
-                        }`}
-                      />
-                    ))}
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      Paper Tint
+                    </label>
+                    <div className="flex gap-1.5">
+                      {PAPER_THEMES.map((theme) => (
+                        <button
+                          key={theme.id}
+                          type="button"
+                          onClick={() => {
+                            setPaperTheme(theme);
+                            saveVisualPreference({ paper_theme: theme.id });
+                          }}
+                          style={{ backgroundColor: theme.bg }}
+                          title={theme.label}
+                          className={`w-7 h-7 rounded-lg border ${
+                            paperTheme.id === theme.id
+                              ? "ring-2 ring-blue-800 border-blue-800"
+                              : "border-slate-300"
+                          }`}
+                        />
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )}
             </section>
 
             {error && (
@@ -729,136 +818,25 @@ export default function App() {
               </div>
             )}
 
-            {/* Syllable-Segmented & Colour-Highlighted Reader Card */}
             {segmented && (
-              <section
-                style={{ backgroundColor: paperTheme.bg, fontFamily }}
-                className="rounded-2xl shadow-sm border border-slate-200 p-6 space-y-5 transition-colors"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs font-bold uppercase tracking-wide text-slate-500">
-                      Tap syllable to hear audio
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFocusMode(!focusMode);
-                        setRevealedCount(1);
-                      }}
-                      className={`text-xs font-semibold px-3 py-1 rounded-full border transition ${
-                        focusMode
-                          ? "bg-indigo-700 text-white border-indigo-700"
-                          : "bg-white/80 text-slate-700 border-slate-300 hover:bg-white"
-                      }`}
-                    >
-                      {focusMode ? "Step-by-Step: ON" : "Step-by-Step: OFF"}
-                    </button>
-                  </div>
-
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => playAudio(customText, false)}
-                      disabled={audioLoading}
-                      className="bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 text-xs font-semibold px-3.5 py-2 rounded-lg"
-                    >
-                      {audioLoading ? "Loading Audio..." : "Listen Full Text"}
-                    </button>
-                    <button
-                      onClick={() => playAudio(customText, true)}
-                      disabled={audioLoading}
-                      className="bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold px-3.5 py-2 rounded-lg"
-                    >
-                      Slow Read-Aloud
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap gap-6 items-center py-2">
-                  {segmented.words.map((w, wIdx) => (
-                    <div
-                      key={wIdx}
-                      className="flex flex-wrap items-center p-4 rounded-2xl bg-white/80 border border-slate-200"
-                      style={{ gap: `${syllableGap}px` }}
-                    >
-                      {w.syllables.map((syl) => {
-                        runningSyllableCounter += 1;
-                        const isHidden = focusMode && runningSyllableCounter > revealedCount;
-                        return (
-                          <div key={syl.index} className="flex flex-col items-center gap-1.5">
-                            <button
-                              type="button"
-                              disabled={isHidden}
-                              onClick={() => playAudio(syl.text, false)}
-                              style={
-                                isHidden
-                                  ? { fontSize: `${fontSize}px` }
-                                  : {
-                                      backgroundColor: syl.bg,
-                                      color: syl.textColor,
-                                      borderColor: syl.border,
-                                      fontSize: `${fontSize}px`,
-                                    }
-                              }
-                              className={`px-3.5 py-1.5 rounded-xl border-2 font-bold leading-snug transition ${
-                                isHidden
-                                  ? "bg-slate-200/70 text-transparent border-dashed border-slate-300 select-none"
-                                  : "hover:scale-105 cursor-pointer"
-                              } ${activeSyllable === syl.text ? "ring-4 ring-blue-300" : ""}`}
-                            >
-                              {syl.text}
-                            </button>
-                            {!isHidden && (
-                              <button
-                                type="button"
-                                onClick={() => flagDifficult(syl.text)}
-                                className="text-[11px] text-slate-500 hover:text-rose-700 font-medium"
-                              >
-                                + Flag
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-
-                {focusMode && revealedCount < totalSyllables && (
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => setRevealedCount((c) => c + 1)}
-                      className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold"
-                    >
-                      Reveal Next Syllable ({revealedCount}/{totalSyllables}) &rarr;
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-200/80">
-                  <button
-                    onClick={() =>
-                      handleSelectExercise(
-                        (currentIndex - 1 + exercises.length) % Math.max(exercises.length, 1)
-                      )
-                    }
-                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-sm font-semibold text-slate-700 hover:bg-slate-100"
-                  >
-                    &larr; Previous
-                  </button>
-                  <button
-                    onClick={markFluentAndNext}
-                    className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold"
-                  >
-                    ✓ Read Fluently &amp; Next &rarr;
-                  </button>
-                </div>
-              </section>
+              <InteractiveReader
+                customText={customText}
+                segmented={segmented}
+                fontSize={fontSize}
+                syllableGap={syllableGap}
+                paperTheme={paperTheme}
+                fontFamily={fontFamily}
+                onFlagDifficult={flagDifficult}
+                onPrevious={() =>
+                  handleSelectExercise(
+                    (currentIndex - 1 + exercises.length) % Math.max(exercises.length, 1)
+                  )
+                }
+                onCompleteNext={markFluentAndNext}
+              />
             )}
 
-            {/* Flagged Difficult Letters / Conjuncts Panel */}
-            {difficultUnits.length > 0 && (
+            {!dyslexiaFocus && difficultUnits.length > 0 && (
               <section className="bg-rose-50/70 rounded-2xl border border-rose-200 p-5 space-y-2">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-bold text-rose-900">
